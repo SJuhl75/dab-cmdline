@@ -35,15 +35,17 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> chunk(8 + 3 + len + 3, 0);
         std::copy(buf.begin() + i, buf.begin() + i + 3 + len + 3, chunk.begin() + 8);
         ssrz_listener(chunk);
+        if (frames + 1 >= (size_t)(argc > 2 ? atoi(argv[2]) : 1000000)) break;
         frames++;
         i += 3 + len + 3;
     }
     std::cerr << "[file] " << frames << " frames, " << buf.size() << " bytes\n";
 
-    // Grid-Dump (ZM013 -> unique_coordinates): lat,lon,hgt
+    // Grid-Dump (ZM013 -> unique_coordinates): lat,lon in Grad, hgt
     std::cout << "# grid points: " << unique_coordinates.size() << "\n";
     for (const auto &c : unique_coordinates) {
-        std::cout << "GRID," << c[0] << "," << c[1] << "," << c[2] << "\n";
+        std::cout << "GRID," << c[0] * 180.0 / M_PI << ","
+                  << c[1] * 180.0 / M_PI << "," << c[2] << "\n";
     }
     return 0;
 }

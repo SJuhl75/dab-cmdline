@@ -726,7 +726,7 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         { 51, {12       }}, // ZDF051 GPS week number
         { 52, {20       }}, // ZDF052 GPS epoch time
         { 91, { 4, 0    }}, // ZDF091 Number of Grids
-        { 92, { 2, 1, 0 }}, // ZDF092 Order indicator of the grid point
+        { 92, { 2, 0    }}, // ZDF092 Order indicator of the grid point
         { 93, { 8       }}, // ZDF093 Intenger part of the coordinate resolution
         { 94, { 4, 0    }}, // ZDF094 Number of Chains
         { 95, { 5, 0    }}, // ZDF095 Number of Grid Points per Chain
@@ -808,7 +808,10 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
     }
 
     // Remove the processed bits from the input vector
-    if (field_type != 0) bits.erase(bits.begin(), bits.begin() + index + bits_to_add);
+    if (field_type != 0) {
+        size_t n_erase = std::min(bits.size(), (size_t)(index + bits_to_add));
+        bits.erase(bits.begin(), bits.begin() + n_erase);
+    }
 
     // If the value is signed and the most significant bit is set, adjust for two's complement
     if (is_signed && (int_val & (1 << (delta - 1)))) { // bits_to_extract
@@ -1171,225 +1174,70 @@ void MetaGrid(std::vector<uint8_t>& bits, metadata_t& md) {
                    The third point of each reached triangle r3 is reconstructed together with corresponding Point Position Flag in the
                    following fashion ...
                 */
-                for (int j = 0; i < zdf094; ++i) {   // ZDB010 Decode Grid Point Definition block
-                    int zdf095 = fields(bits, 95);   // ZDF095 Number of Grid Points per Chain = Npts/chain PC[5,0]
-                    int zdf096 = fields(bits, 96);   // ZDF096 Grid Bin Size Parameter "p"                  PC[4,0]
-                    std::vector<std::tuple<int_fast64_t, int_fast64_t, bool, bool, bool, bool, int,int,int,int, bool>> chain_point_par(zdf095 >> 1);
-                    int dnu = fields(bits, 0,1); // Dummy read for alignment?
-                    fprintf(stderr, "ZDB10 Predictor=%d ", dnu);
-                    auto lat = ZDB001(bits, zdf096,true);
-                    auto lon = ZDB001(bits, zdf096,true);
-                    chain_point_par[0] = {lat,lon, false, false, false, false, -1,-1,-1,-1,false};
-                    // ZDB010 p0=21 res=1.4e-07 lat0=0.91880138 lon0=0.16068108 n_pts=12
-                    fprintf(stderr, "ZDB10 GridID=%d Npts/ch=%d p_r1=%d dx=%.5f lat0=%6ld->%.5f° lon0=%6ld->%2.5f°\n",
-                                               zdf105, zdf095, zdf096, dx0*1000, lat, (REF_LAT_DEG + lat * dx0) * 180/M_PI, lon,(REF_LON_DEG+lon*dx0)*180/M_PI  );
-                    //fprintf(stderr, "ZDB10 latbin=%s\n", std::bitset<31>(chkbits).to_string().c_str() );
-                    // ZDF096 PC[4,0] Grid Bin Size Parameter | ZDF301 Scale Factor Indicator PC[2,0]? | ZDF302 Bin Size Indicator PC[2,0]?
-                    int zdf315     = fields(bits, 315);  // Actually, it's unclear if this is ZDF315 SSRZ Predictor Flag
-                    /* This flag indicates which subsequent SSRZ Rice Block is present.
-                       0: one SSRZ Rice Block containing 𝑁pts/chain encoded values follow.
-                       1: two SSRZ Rice Block with 1 and 𝑁pts/chain - 1 encoded values, respectively, follow.
-                       This flag is only allowed to 1 if the ZDF103 in the corresponding Compressed Chain Block (ZDB010) is 1
-                       and the Predictor Point Indicator Block ZDB011 is present.
-                       ! The scale factor Indicator a is an unsigned intenger value !
-                       ! Th Bin Size Indicator b is an unsigned intenger value      !
-                    */
-                    int gridbits       = (zdf095 >> 1) -1;           // The amount of set bits seems to correlate to the bit size of zdf096_pc?
-                    uint32_t zdf096_pc = fields(bits,999, gridbits); // ZDF096 PC Grid Bin Size Parameter for chain points for Npts/chain
-                    int zdf096_std     = (zdf315 << 3) | ((zdf096_pc >> (gridbits - 3)) & 0x07); // Corrected reconstruction of zdf096_std
-                    //int zdf096_std    = fields(bits, 96); // Corrected reconstruction of zdf096_std
-                    int dxc = dx0;  //(1 << zdf301) * dx *0 +1;
-                    int zdf302 = CntBitSet(zdf096_pc, zdf105); // Count set bits in the masked value
-                    fprintf(stderr,"ZDB10 Grid=%d Npts/ch=%d p_r1=%d p_ch(zdf096)=%d gridbits=%d > p_rb(calc)=%d\n",
-                                           zdf105,    zdf095, zdf096,zdf096_std, gridbits, zdf302 );
+                for (int j = 0; j < zdf094; ++j) {   // ZDB010 Compressed Chain Block (Table 7.12)
+                    int n_pts = fields(bits, 95);    // ZDF095 Npts/chain (+1 offset in fields())
+                    int p0    = fields(bits, 96);    // ZDF096 bin size for first chain point
+                    if (n_pts < 1) break;
+                    int_fast64_t lat_i = ZDB001(bits, p0, true);
+                    int_fast64_t lon_i = ZDB001(bits, p0, true);
+                    double lat0 = dx0 * (double)lat_i;   // rad
+                    double lon0 = dx0 * (double)lon_i;   // rad
+                    std::array<double, 2> r1 = {lat0, lon0};
+                    std::array<double, 2> r2 = r1;
+                    std::vector<double> ss, ds, heights;
+                    std::vector<int> bfl, pfl, lfl, rfl;
+                    int p_dl = -1;
 
-                    for (size_t k = 1; k < chain_point_par.size(); ++k) { // Update chain_point_par structure with bit flags
-                        // lat += ZDB001(bits, zdf302); // ΔLat
-                        // lon += ZDB001(bits, zdf302); // ΔLon
-                        std::get<0>(chain_point_par[k]) = ZDB001(bits, zdf302); // dLat
-                        std::get<1>(chain_point_par[k]) = ZDB001(bits, zdf302); // dLon
-                        //fprintf(stderr, "ZDB10 Chain Point Mystery Bit =%d %d\n",(zdf096_pc >> (chain_point_par.size() - 1 - k)) & 0x01,(chain_point_par.size() - 1 - k));
-                        std::get<10>(chain_point_par[k]) = (zdf096_pc >> (chain_point_par.size() - 1 - k)) & 0x01;
-                        //fprintf(stderr, "ZDB10 Chain Point %d -> dLat=%ld dLon=%ld\n", k, std::get<0>(chain_point_par[k]), std::get<1>(chain_point_par[k]));
-                    }
-                    /* "The SSRZ Compressed Chain Block provides six(?) parameters for the third and each subsequent point (ds, 𝑑𝑠):
-                        - Use Baseline Flag      (ZDF095? -> zdf097),
-                        - Point Position Flag    (ZDF096? -> zdf098),
-                        - Add Baseline Left Flag (ZDF097? -> zdf099), and
-                        - Add Baseline Right Flag(ZDF098? -> zdf100)."
-                    */
-                    auto zdf097 = fields(bits, 97, (zdf095 >> 1) - 2);   // ZDF097 Use Baseline Flag
-                    auto zdf098 = fields(bits, 98, (zdf095 >> 1) - 2);   // ZDF098 Point Position Flag
-                    auto zdf099 = fields(bits, 99, (zdf095 >> 1) - 2);   // ZDF099 Add Baseline Left Flag
-                    auto zdf100 = fields(bits,100, (zdf095 >> 1) - 2);   // ZDF100 Add Baseline Right Flag
-                    for (size_t k = 2; k < chain_point_par.size(); ++k) { // Update chain_point_par structure with bit flags
-                        std::get<2>(chain_point_par[k]) = (zdf097 >> (chain_point_par.size() - 1 - k)) & 0x01;
-                        std::get<3>(chain_point_par[k]) = (zdf098 >> (chain_point_par.size() - 1 - k)) & 0x01;
-                        std::get<4>(chain_point_par[k]) = (zdf099 >> (chain_point_par.size() - 1 - k)) & 0x01;
-                        std::get<5>(chain_point_par[k]) = (zdf100 >> (chain_point_par.size() - 1 - k)) & 0x01;
-                    }
-                    // Print a nicely formatted table header
-                    fprintf(stderr, "\n%-2s %-6s %-9s %-6s %-9s %-2s %-2s %-2s %-2s %-2s\n",
-                                "NO", "dLat", "Lat", "dLon", "Lon", "B", "P", "L", "R", "?");
-                    fprintf(stderr, "%-2s %-6s %-9s %-6s %-9s %-2s %-2s %-2s %-2s %-2s\n",
-                            "--", "------", "---------", "------", "---------", "-", "-", "-", "-", "-");
-
-                    // Print each chain point in a table row -> MakeGrid(r1, r2, ss, ds, b_flag_list, p_flag_list, l_flag_list, r_flag_list, res)
-                    // ... compressed chain block with main objects: n_pts, lat, lon, hgt. Lat, lon, hgt
-                    // are ellipsoidal coordinates described as vectors with n_pts components
-                    for (size_t k = 0; k < chain_point_par.size(); ++k) {
-                        fprintf(stderr, "%-02zu %+06ld %+06f %+06ld %+06f %-2s %-2s %-2s %-2s %-2s\n",
-                                k + 1,
-                                std::get<0>(chain_point_par[k]), (k == 0 ? dx0 : dx0 * std::get<0>(chain_point_par[k])),
-                                std::get<1>(chain_point_par[k]), (k == 0 ? dx0 : dx0 * std::get<1>(chain_point_par[k])),
-                                k < 2 ? "-" : (std::get<2>(chain_point_par[k]) ? "Y" : "N"),
-                                k < 2 ? "-" : (std::get<3>(chain_point_par[k]) ? "Y" : "N"),
-                                k < 2 ? "-" : (std::get<4>(chain_point_par[k]) ? "Y" : "N"),
-                                k < 2 ? "-" : (std::get<5>(chain_point_par[k]) ? "Y" : "N"),
-                                k < 1 ? "-" : (std::get<10>(chain_point_par[k]) ? "Y" : "N"));
+                    if (n_pts > 1) {
+                        p_dl = fields(bits, 96);     // ZDF096 bin size for chain deltas
+                        std::vector<int_fast64_t> d(2 * (n_pts - 1));
+                        for (int k = 0; k < 2 * (n_pts - 1); k++) {
+                            d[k] = ZDB001(bits, p_dl);
+                        }
+                        r2 = {lat0 + dx0 * (double)d[0], lon0 + dx0 * (double)d[1]};
+                        for (int k = 2; k + 1 < 2 * (n_pts - 1); k += 2) {
+                            ds.push_back(dx0 * (double)d[k]);
+                            ss.push_back(dx0 * (double)d[k + 1]);
+                        }
+                        for (int k = 0; k < n_pts - 2; k++) bfl.push_back(fields(bits,  97));
+                        for (int k = 0; k < n_pts - 2; k++) pfl.push_back(fields(bits,  98));
+                        for (int k = 0; k < n_pts - 2; k++) lfl.push_back(fields(bits,  99));
+                        for (int k = 0; k < n_pts - 2; k++) rfl.push_back(fields(bits, 100));
                     }
 
+                    int zdf101 = 0, zdf102 = 0;
                     if (gd_tag == 3) {
-                        zdf101 = fields(bits,101);   // ZDF101 Height Flag "hgt_flag"
+                        zdf101 = fields(bits, 101);
                         if (zdf101 == 1) {
-                            zdf102 = fields(bits,102); // ZDF102 Grid Point Height resolution "hgt_res"
+                            zdf102 = fields(bits, 102);
+                            int p_h0 = fields(bits, 96);
+                            int h0 = zdf102 * (int)ZDB001(bits, p_h0);
+                            heights.push_back((double)h0);
+                            int p_dh = fields(bits, 96);
+                            for (int k = 1; k < n_pts; k++) {
+                                h0 += zdf102 * (int)ZDB001(bits, p_dh);
+                                heights.push_back((double)h0);
+                            }
                         }
-                        fprintf(stderr, "ZDB010 gd_tag=%d GridID=%d Height Flag(zdf101)=%d%s\n", gd_tag, zdf105, zdf101, zdf101 > 0 ? (" Grid point height res(zdf102)=" + std::to_string(zdf102) + "m").c_str() : "");
-                        if (zdf101 >= 2) return;
                     }
 
-                    // ZDB001 Height differences of chain points
-                    if ((gd_tag == 3 && zdf101 == 1) || (gd_tag == 4 && zdf102 > 0)) {
-                        int zdf096_h0 = fields(bits, 96);  // ZDF096 Grid Bin Size Parameter
-                        int h1=-1,h0 = zdf102 * ZDB001(bits, zdf096_h0);   // ZDB001 Height of first chain point
-                        std::get<6>(chain_point_par[0]) = h0;
-                        auto zdf096_dh = fields(bits, 96);  // ZDF096 Grid Bin Size Parameter
-                        fprintf(stderr, "ZDB010 Height of first chain point (h0)=%dm res=%d p_h0=%d p_dh=%d\n", h0, zdf102, zdf096_h0, zdf096_dh);
-                        for (int k = 0; k < (zdf095 >> 1) - 1; ++k) {
-                            h0 += zdf102 * ZDB001(bits, zdf096_dh);
-                            std::get<6>(chain_point_par[k + 1]) = h0;
-                        }
-                        fprintf(stderr, "ZDB010 Δh of chain points = [");
-                        for (size_t k = 1; k < chain_point_par.size(); ++k) {
-                            fprintf(stderr, "%d ", std::get<6>(chain_point_par[k]));
-                        }
-                        fprintf(stderr, "]\n");
-                    }
-
-                    /* Reconstruct the lat, lon points of the chain
-                    std::vector<double> latv = {dx0 * std::get<0>(chain_point_par[0]), dx0 * std::get<0>(chain_point_par[1])};
-                    std::vector<double> lonv = {dx0 * std::get<1>(chain_point_par[0]), dx0 * std::get<1>(chain_point_par[1])};
-                    size_t kk = 0; // index defining the baseline to use
-                    std::vector<std::pair<double, double>> r1_list = {{latv[0], lonv[0]}};
-                    std::vector<std::pair<double, double>> r2_list = {{latv[1], lonv[1]}};
-
-                    fprintf(stderr, "Initial Baselines:\n");
-                    fprintf(stderr, "r1: (%f, %f)\n", latv[0], lonv[0]);
-                    fprintf(stderr, "r2: (%f, %f)\n", latv[1], lonv[1]);*/
-
-                    // INTEGRATE!
-                    // Initial points r1 and r2
-                    //double res = dx0; // 1.4e-07;
-                    /*std::array<double, 2> r1 = {0.91880138, 0.16068108};
-                    std::array<double, 2> r2 = {0.91247996, 0.15554532};*/
-
-                    // lat0=-10924->-0.030587, lon0=-6020->-0.016856
-                    //DBG MAKEGRID r1=[-0.96043808 -0.52927840] r2=[-0.97723080 -0.59416336]
-
-                    double factor = -0.1;
-                    std::array<double, 2> r1 = {factor * dx0 * std::get<0>(chain_point_par[0]), factor * dx0 * std::get<1>(chain_point_par[0])};
-                    std::array<double, 2> r2 = {factor * dx0 * (std::get<0>(chain_point_par[0]) + std::get<0>(chain_point_par[1])),
-                                                factor * dx0 * (std::get<1>(chain_point_par[0]) + std::get<1>(chain_point_par[1]))};
-                    /*fprintf(stderr,"ZDB10 lat0=%d -> %f lon0=%d -> %f dx0=%f/1000\n", std::get<0>(chain_point_par[0]), dx0*std::get<0>(chain_point_par[0]),
-                                                                               std::get<1>(chain_point_par[0]), dx0*std::get<1>(chain_point_par[0]), dx0*1000);
-
-                    fprintf(stderr,"ZDB10 lat1=%d -> %f lon1=%d -> %f dx0=%f/1000\n", std::get<0>(chain_point_par[1]), dx0*std::get<0>(chain_point_par[1]),
-                                                                               std::get<1>(chain_point_par[1]), dx0*std::get<1>(chain_point_par[1]), dx0*1000);
-                    std::cout << "ZDB10 r1: [" << r1[0] << ", " << r1[1] << "]" << std::endl;
-                    std::cout << "ZDB10 r2: [" << r2[0] << ", " << r2[1] << "]" << std::endl;*/
-
-                    // ss array
-                    /*std::vector<double> ss = {
-                        -0.00100058, 0.00086352, 0.00486458, 0.00789684, -0.00041006,
-                        0.00057302, 0.00274078, -0.0016954, -0.00319998, 0.00632814
-                    };
-                    // ds array
-                    std::vector<double> ds = {
-                        1.17460e-04, -1.43864e-03, -2.26590e-03, 9.66000e-06, -3.86862e-03,
-                        -1.74650e-03, -6.29440e-04, 8.17180e-04, -1.52474e-03, 1.03264e-03
-                    };*/
-                    std::vector<double> ss;
-                    std::vector<double> ds;
-                    for (size_t n = 2; n < chain_point_par.size(); ++n) {
-                        double dlat = factor * dx0 * std::get<0>(chain_point_par[n]);
-                        double dlon = factor * dx0 * std::get<1>(chain_point_par[n]);
-                        ss.push_back(dlat);
-                        ds.push_back(dlon);
-                    }
-                    /*fprintf(stderr, "DBG MAKEGRID n=%d/%d ss=[", (int)ss.size(),chain_point_par.size());
-                    for (const auto& val : ss) { fprintf(stderr, "%+e ", val); }
-                    fprintf(stderr, "]\n");
-                    fprintf(stderr, "DBG MAKEGRID ds=[");
-                    for (const auto& val : ds) { fprintf(stderr, "%+e ", val); }
-                    fprintf(stderr, "]\n");*/
-
-                    // Height data (ellipsoidal heights in meters)
-                    /*std::vector<double> heights = {
-                        45.2, 42.1, 48.5, 40.3, 50.1, 43.7,
-                        52.3, 46.8, 49.2, 38.5, 41.9, 44.6
-                    };*/
-                    std::vector<double> heights;
-                    for (const auto& point : chain_point_par) {
-                        heights.push_back(std::get<6>(point));
-                    }
-
-                    // Flags
-                    /* std::vector<int> bfl = {1, 1, 0, 1, 0, 0, 0, 0, 0, 1};  // use_base_flag
-                    std::vector<int> pfl = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1};  // pos_flag
-                    std::vector<int> left = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0};  // add_left_flag
-                    std::vector<int> right = {1, 0, 0, 0, 1, 1, 0, 0, 0, 0}; // add_right_flag */
-                    std::vector<int> bfl, pfl, left, right;
-                    for (size_t n = 2; n < chain_point_par.size(); ++n) {
-                        bfl.push_back(std::get<2>(chain_point_par[n]) ? 1 : 0);
-                        pfl.push_back(std::get<3>(chain_point_par[n]) ? 1 : 0);
-                        left.push_back(std::get<4>(chain_point_par[n]) ? 1 : 0);
-                        right.push_back(std::get<5>(chain_point_par[n]) ? 1 : 0);
-                    }
-
-                    /*std::cout << "DBG MAKEGRID r1=[" << r1[0] << " " << r1[1] << "] "
-                            << "r2=[" << r2[0] << " " << r2[1] << "]" << std::endl;*/
-
-                    // Create MakeGrid instance
-                    MakeGrid grid(r1, r2, ss, ds, bfl, pfl, left, right, heights);
-
-                    // Print results
-                    //grid.print_results();
-                    //export_to_geojson(grid, "grid_demo.geojson");
+                    fprintf(stderr, "ZDB010 GridID=%d n_pts=%d p0=%d p_dl=%d lat0=%.7f deg lon0=%.7f deg\n",
+                            zdf105, n_pts, p0, p_dl, lat0 * 180.0 / M_PI, lon0 * 180.0 / M_PI);
+                    MakeGrid grid(r1, r2, ss, ds, bfl, pfl, lfl, rfl, heights);
                     export_to_geojson_3d(grid, "ssrz_gridID_" + std::to_string(zdf105) + ".geojson");
 
 
 
-                    /* ZDB011 SSRZ Predictor Point Indicator Block 3x ZDF104[PC2,0] 7.2.11
-                       The SSRZ Predictor Point Indicator Block provides the indices 𝑎, 𝑏, 𝑐 of the three grid points
-                       (in a chain) that are used in the gridded data predictor algorithm. Due to the iterative
-                       representation/encoding of a chain these indices are mostly close to the index of the current point 𝑖.
-                       For this reason, the differences 𝛿𝑎, 𝛿𝑏, 𝛿𝑐 between the indices 𝑎, 𝑏, 𝑐 and 𝑖 are transmitted */
-                    auto zdf103 = fields(bits,103);   // ZDF103 Gridded Data Predictor Points Flag
-                    fprintf(stderr, "ZDB010 Gridded Data Predictor Points Flag(zdf103)=%d\n", zdf103);
-                    if (zdf103 == 1) { // Nur im Grid 13?
-                        for (int k = 1; k < (zdf095>>1)-1; ++k) {
-                            auto zdf104a = fields(bits,104); // ZDF104 Predictor Point Indicator δa
-                            auto zdf104b = fields(bits,104); // ZDF104 Predictor Point Indicator δb
-                            auto zdf104c = fields(bits,104); // ZDF104 Predictor Point Indicator δc
-                            std::get<7>(chain_point_par[k+1]) = zdf104a;
-                            std::get<8>(chain_point_par[k+1]) = zdf104b;
-                            std::get<9>(chain_point_par[k+1]) = zdf104c;
-                            fprintf(stderr, "ZDB011 Predictor Point Indicator %02d: δa,δb,δc=[%d,%d,%d]\n", k, zdf104a, zdf104b, zdf104c);
+                    /* ZDB011 SSRZ Predictor Point Indicator Block (only present if ZDF103==1).
+                       Per point (Npts/chain-3 blocks) three ZDF104 indicators follow. */
+                    auto zdf103 = fields(bits, 103);
+                    if (zdf103 == 1) {
+                        for (int k = 0; k < n_pts - 3; k++) {
+                            (void)fields(bits, 104);   // delta a
+                            (void)fields(bits, 104);   // delta b
+                            (void)fields(bits, 104);   // delta c
                         }
                     }
-                    //if (zdf105 == 1 || zdf105 == 2 || zdf105 == 3 || zdf105 == 4) {
-                    fprintf(stderr, "ZDB010 Grid ID=%d Npts/chain=%d zdf302=%d zdf096=%d zdf096a=%d", zdf105, zdf095 >> 1, zdf302, zdf096, zdf096a);
-                    return;
                     //}
 
                     /* Chapter 3.7.3.3 SSRZ Compressed Chain Data Block
