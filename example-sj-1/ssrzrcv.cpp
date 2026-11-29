@@ -1308,6 +1308,7 @@ static rice_block_def_t read_zdb021(std::vector<uint8_t>& bits, int n_par)
  * NTRIP-Server (Port 5003): verteilt die erzeugten RTCM3-Frames live
  * ------------------------------------------------------------------------- */
 static int g_ntrip_port = 5003;
+static int g_gps_tow = -1;      // ZM009 ZDF052 (GPS-Sekunden der Woche)
 static std::vector<int> g_clients;
 static std::mutex g_cli_mtx;
 static std::atomic<bool> g_srv_stop{false};
@@ -1440,6 +1441,7 @@ typedef struct {
 } ssrz_ssr_t;
 
 static ssrz_ssr_t g_ssr;
+static int ssr_tow() { return (g_gps_tow >= 0) ? g_gps_tow : (g_ssr.t15 * 900) % 604800; }
 
 /* RTCM-Signalreihenfolge (RTKLIB ssr_sig_gps) - Basis fuer das SSRZ->RTCM-Mapping */
 static const char* const rtcm_sig_gps[20] = {
@@ -1485,7 +1487,7 @@ static void gen_ssr_cbias(int sys, int mt, FILE* f)
     int np = (sys == 2) ? 5 : 6;
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put((uint32_t)ssr_tow(), 20);   // TOW
     bw.put(11, 4);                                        // UDI
     bw.put(0, 1);                                         // multiple message
     bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
@@ -1528,7 +1530,7 @@ static void gen_ssr_orbit(int sys, int mt, FILE* f)
     }
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put((uint32_t)ssr_tow(), 20);   // TOW
     bw.put(11, 4);                                        // UDI = 900 s
     bw.put(0, 1);                                         // multiple message
     bw.put(0, 1);                                         // satellite ref datum
@@ -1562,7 +1564,7 @@ static void gen_ssr_clock(int sys, int mt, FILE* f)
     int np = (sys == 1) ? 6 : (sys == 2 ? 5 : 6);
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put((uint32_t)ssr_tow(), 20);   // TOW
     bw.put(11, 4);                                        // UDI = 900 s
     bw.put(0, 1);                                         // multiple message
     bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
@@ -2826,6 +2828,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     }
                     if (zdf230 == 5 || zdf230 == 6 )  {
                         auto zdf052 = fields(msg_content_bits, 52);  // GPS epoch time
+                        g_gps_tow = zdf052;
                         fprintf(stderr, "ZM009 ZDF052=%d (GPS epoch time)\n", zdf052);
                     } else {
                         std::cerr << "Error: Unsupported ZDF230 value: " << zdf230 << std::endl;
