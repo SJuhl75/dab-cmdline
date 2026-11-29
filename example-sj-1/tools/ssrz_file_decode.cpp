@@ -39,5 +39,11 @@ int main(int argc, char **argv) {
         i += 3 + len + 3;
     }
     std::cerr << "[file] " << frames << " frames, " << buf.size() << " bytes\n";
+
+    // Grid-Dump (ZM013 -> unique_coordinates): lat,lon,hgt
+    std::cout << "# grid points: " << unique_coordinates.size() << "\n";
+    for (const auto &c : unique_coordinates) {
+        std::cout << "GRID," << c[0] << "," << c[1] << "," << c[2] << "\n";
+    }
     return 0;
 }
