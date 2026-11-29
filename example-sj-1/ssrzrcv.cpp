@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>          // NTRIP-Server
 #include <atomic>
+#include <csignal>         // SIGINT/SIGTERM fuer sauberes Beenden
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -1363,7 +1364,59 @@ static void ntrip_start(int port)
 {
     g_ntrip_port = port;
     g_srv_thread = std::thread(ntrip_server_thread);
-    g_srv_thread.detach();
+    std::atexit([]() {                 /* Thread sauber beenden (sonst SEGV beim Exit) */
+        g_srv_stop = true;
+        if (g_srv_thread.joinable()) g_srv_thread.join();
+    });
+}
+
+/* --- Broadcast-Ephemeriden aus dem Stream: IODE je Satellit merken ---------
+   Der GEPOS-Datenstrom enthaelt neben den SSRZ-Bloecken auch RTCM-Ephemeriden
+   (1019 GPS, 1020 GLO, 1042 BDS, 1046 GAL). RTKLIB akzeptiert SSR-Korrekturen
+   nur, wenn ssr.iode zur jeweils gueltigen Broadcast-Ephemeride passt, daher
+   wird die IODE hier mitgelesen und in die Orbit-Nachrichten eingetragen.
+   Bitpositionen wie in RTKLIB decode_type1019/1020/1042/1046 (Bit 0 = MT). */
+static int g_iode[7][64];
+static bool g_iode_ready = false;
+
+static inline uint32_t bitfield(const uint8_t* b, int pos, int len)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < len; i++) {
+        int p = pos + i;
+        v = (v << 1) | ((b[p >> 3] >> (7 - (p & 7))) & 1u);
+    }
+    return v;
+}
+
+static void track_rtcm_eph(const uint8_t* c, int len_bytes)
+{
+    if (!g_iode_ready) { std::memset(g_iode, 0xFF, sizeof g_iode); g_iode_ready = true; }
+    if (len_bytes < 10) return;
+    uint32_t mt = bitfield(c, 0, 12);
+    int prn = (int)bitfield(c, 12, 6);
+    int iode = -1, sys = 0;
+    {
+        static bool dbg[1300] = {false};
+        if (mt < 1300 && !dbg[mt]) { dbg[mt] = true;
+            fprintf(stderr, "EPHDBG mt=%u prn=%d len=%d\n", mt, prn, len_bytes); }
+    }
+
+    if      (mt == 1019) { sys = 1; iode = (int)bitfield(c, 48, 8); }
+    else if (mt == 1020) { sys = 2; iode = (int)bitfield(c, 41, 7); }   /* tb */
+    else if (mt == 1046) { sys = 3; iode = (int)bitfield(c, 30, 10); }
+    else if (mt == 1042) { sys = 6;                                     /* aus toc */
+                           double toc = bitfield(c, 49, 17) * 8.0;
+                           iode = ((int)(toc / 720.0)) % 240; }
+    else return;
+
+    if (prn > 0 && prn < 64) {
+        if (g_iode[sys][prn] != iode) {
+            static const char sc[7] = {'?', 'G', 'R', 'E', 'J', 'S', 'C'};
+            fprintf(stderr, "EPH %c%02d iode=%d\n", sc[sys], prn, iode);
+        }
+        g_iode[sys][prn] = iode;
+    }
 }
 
 /* NTRIP-Server genau einmal starten; auch von main() aufrufbar, damit Port
@@ -1372,7 +1425,14 @@ static void ntrip_start(int port)
 static std::once_flag g_ntrip_once;
 void ssrz_start_ntrip()
 {
-    std::call_once(g_ntrip_once, []() { ntrip_start(5003); });
+    std::call_once(g_ntrip_once, []() {
+        ntrip_start(5003);
+        /* Beim Abbruch (^C/SIGTERM) ueber exit() gehen, damit der atexit-Handler
+           den Server-Thread joint. Ohne das raeumt die Static-Destruction
+           waehrend der Thread noch laeuft -> Segmentation fault. */
+        std::signal(SIGINT,  [](int) { std::exit(0); });
+        std::signal(SIGTERM, [](int) { std::exit(0); });
+    });
 }
 
 /* ---------------------------------------------------------------------------
@@ -1561,7 +1621,9 @@ static void gen_ssr_orbit(int sys, int mt, FILE* f)
     for (int k : idx) {
         const ssrz_sat_t& s = g_ssr.sat[k];
         bw.put((uint32_t)(s.prn & ((1 << np) - 1)), np);
-        bw.put(0, ni);                                            // IODE
+        int iode = 0, prn = s.prn;
+        if (prn > 0 && prn < 64 && g_iode[sys][prn] >= 0) iode = g_iode[sys][prn];
+        bw.put((uint32_t)(iode & ((1 << ni) - 1)), ni);           // IODE
         bw.put(0, nj);                                            // IODCRC
         bw.put_s((int32_t)std::lround(s.orb[0] / 1e-4), 22);      // radial  [1e-4 m]
         bw.put_s((int32_t)std::lround(s.orb[1] / 4e-4), 20);      // along   [4e-4 m]
@@ -2228,8 +2290,14 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                 }
 
                 uint16_t msg_type = (msg_content[0] << 4) | (msg_content[1] >> 4);
+                track_rtcm_eph(msg_content.data(), (int)msg_content.size());
                 if (msg_type != 4090) {
-                    std::cerr << "Error: RTCM message type " << msg_type << " not supported." << std::endl;
+                    static bool warned[1300] = {false};
+                    if (msg_type < 1300 && !warned[msg_type]) {
+                        warned[msg_type] = true;
+                        std::cerr << "RTCM message type " << msg_type
+                                  << " empfangen (nicht ausgewertet)" << std::endl;
+                    }
                     ii += 6 + msg_len;   // skip this frame, otherwise endless loop
                     continue;
                 }
