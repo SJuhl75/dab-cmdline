@@ -1275,6 +1275,7 @@ struct lr_meta_t {
     std::vector<int> orb_res_raw;               // ZDF064/065/066
     std::vector<rice_block_def_t> rb_orb;
     int  n_vel = 0;
+    std::vector<int> vel_res_raw;               // ZDF067/068/069
     std::vector<rice_block_def_t> rb_vel;
     int  cb_res_raw = 0;                        // ZDF070
     int  n_rb_cb = 0;
@@ -1365,7 +1366,9 @@ static void read_zmb002(std::vector<uint8_t>& bits, int tag)
     }
     g_lr_meta.n_vel = fields(bits, 44);                       // ZDF044 velocity params
     if (g_lr_meta.n_vel == 3) {
-        fields(bits, 67); fields(bits, 68); fields(bits, 69); // ZDF067-069
+        g_lr_meta.vel_res_raw.push_back(fields(bits, 67));    // ZDF067 radial
+        g_lr_meta.vel_res_raw.push_back(fields(bits, 68));    // ZDF068 along
+        g_lr_meta.vel_res_raw.push_back(fields(bits, 69));    // ZDF069 cross
         n_rb = fields(bits, 42);                              // ZDF042 velocity blocks
         for (int i = 0; i < n_rb; i++) {
             g_lr_meta.rb_vel.push_back(read_zdb021(bits, 3));
@@ -2032,6 +2035,33 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                         omx = std::max(omx, v);
                                     }
                                     n_o++;
+                                }
+                            }
+                        }
+                        /* ZDB003: low rate velocity (radial/along/cross),
+                           resolution ZDF067-069 = 0.001 mm/s. */
+                        long n_v = 0;
+                        for (int vi = 0; vi < g_lr_meta.n_vel &&
+                                         vi < (int)g_lr_meta.vel_res_raw.size(); vi++) {
+                            double res0 = g_lr_meta.vel_res_raw[vi] * 1e-6;
+                            for (const rice_block_def_t& rb : g_lr_meta.rb_vel) {
+                                int p0 = (vi < (int)rb.bins.size()) ? rb.bins[vi] : 0;
+                                std::vector<size_t> idx;
+                                for (size_t k = 0; k < g_lr_sv_ids.size(); k++) {
+                                    int gnss = g_lr_sv_ids[k] / 1000;
+                                    if (((rb.gnss_mask >> (16 - gnss)) & 1)) idx.push_back(k);
+                                }
+                                if (idx.empty()) continue;
+                                int a = fields(msg_content_bits, 301);
+                                int b = fields(msg_content_bits, 302);
+                                int p = b + p0;
+                                for (size_t k : idx) {
+                                    int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                    if (raw != std::numeric_limits<int_fast64_t>::min()) {
+                                        double v = res0 * std::pow(2.0, a) * (double)raw;
+                                        (void)v;
+                                    }
+                                    n_v++;
                                 }
                             }
                         }
