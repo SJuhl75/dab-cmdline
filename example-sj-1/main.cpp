@@ -105,6 +105,7 @@ std::atomic<bool>ensembleRecognized;
 
 static
 audioBase	*soundOut	= NULL;
+static FILE	*rawFile	= NULL;	/* -Z: raw subchannel capture */
 
 #ifdef	DATA_STREAMER
 tcpServer	tdcServer (8888);
@@ -173,7 +174,7 @@ void	programdata_Handler (audiodata *d, void *ctx) {
 static
 void	dataOut_Handler (const char * dynamicLabel, void *ctx) {
 	(void)ctx;
-	fprintf (stderr, "%s\n", dynamicLabel);
+	fprintf (stderr, "DBG: dataOut_Handler_%s\n", dynamicLabel);
 }
 //
 //	Note: the function is called from the tdcHandler with a
@@ -191,31 +192,42 @@ static
 void	bytesOut_Handler (uint8_t *data, int16_t amount,
 	                  uint8_t type, void *ctx) {
 #ifdef DATA_STREAMER
-uint8_t localBuf [amount + 8];
-int16_t i;
-	localBuf [0] = 0xFF;
-	localBuf [1] = 0x00;
-	localBuf [2] = 0xFF;
-	localBuf [3] = 0x00;
-	localBuf [4] = (amount >> 8) & 0xFF;
-	localBuf [5] = amount & 0xFF;
-	localBuf [6] = 0x00;
-	localBuf [7] = type == 0 ? 0 : 0xFF;
-	for (i = 0; i < amount; i ++)
-	   localBuf [8 + i] = data[i];
-	fprintf(stderr,"tdcServer::out[%d]\n",amount+8);
-	tdcServer. sendData (localBuf, amount + 8);
+// raw subchannel data for offline analysis (SSRZ frames, no 8-byte header)
+if (rawFile != NULL && amount > 0) {
+	fwrite (data, 1, amount, rawFile);
+	fflush (rawFile);
+}
+//uint8_t localBuf [amount + 8];
+std::vector<uint8_t> localBuf(amount + 8);
 
-	// Pass the data to the separate thread
-	// std::vector<uint8_t> data_buffer(localBuf, localBuf + amount + 8);
-	// std::thread ssrz_thread(ssrz_listener, data_buffer);
-	// Pass data to ssrz_listener thread
-	if (ssrz_thread.joinable()) {
-	   ssrz_thread.join();  // Ensure previous thread is done
-	}
-	std::vector<uint8_t> data_buffer(localBuf, localBuf + amount + 8);
-	ssrz_thread = std::thread(ssrz_listener,data_buffer);
-	
+int16_t i;
+localBuf[0] = 0xFF;
+localBuf[1] = 0x00;
+localBuf[2] = 0xFF;
+localBuf[3] = 0x00;
+localBuf[4] = (amount >> 8) & 0xFF;
+localBuf[5] = amount & 0xFF;
+localBuf[6] = 0x00;
+localBuf[7] = type == 0 ? 0 : 0xFF;
+for (i = 0; i < amount; i++)
+	localBuf[8 + i] = data[i];
+fprintf(stderr, "tdcServer::out[%d]\n", amount + 8);
+//tdcServer.sendData(localBuf, amount+8); 
+tdcServer.sendData(localBuf.data(), amount+8); 
+
+// Pass data to ssrz_listener thread
+if (ssrz_thread.joinable()) {
+	ssrz_thread.join(); // Ensure previous thread is done
+}
+// Randomly generates memory access issues
+//std::vector<uint8_t> data_buffer(localBuf, localBuf + amount + 8);
+//ssrz_thread = std::thread(ssrz_listener,data_buffer);
+
+// Use a shared_ptr to manage the lifetime of the buffer
+auto data_buffer = std::make_shared<std::vector<uint8_t>>(localBuf); 
+ssrz_thread = std::thread([data_buffer]() {
+	static_cast<void(*)(std::vector<uint8_t>)>(ssrz_listener)(*data_buffer); // Explicitly cast to the correct function signature
+});
 
 #else
 	(void)data;
@@ -262,41 +274,42 @@ void	mscQuality	(int16_t fe, int16_t rsE, int16_t aacE, void *ctx) {
 }
 
 int	main (int argc, char **argv) {
-// Default values
-uint8_t		theMode		= 1;
-std::string	theChannel	= "11C";
-uint8_t		theBand		= BAND_III;
-int16_t		ppmCorrection	= 0;
-#ifdef	HAVE_SDRPLAY
-int16_t		GRdB		= 30;
-int16_t		lnaState	= 2;
-#else
-int		theGain		= 35;	// scale = 0 .. 100
-#endif
-std::string	soundChannel	= "default";
-int16_t		latency		= 10;
-int16_t		timeSyncTime	= 5;
-int16_t		freqSyncTime	= 10;
-int16_t		progSyncTime	= 5;
-bool		autogain	= false;
-int	opt;
-struct sigaction sigact;
-bandHandler	dabBand;
-deviceHandler	*theDevice;
-#ifdef	HAVE_WAVFILES
-std::string	fileName;
-#elif	HAVE_RAWFILES
-std::string	fileName;
-#elif HAVE_RTL_TCP
-std::string	hostname = "127.0.0.1";		// default
-int32_t		basePort = 1234;		// default
-#endif
-bool	err;
+	// Default values
+	uint8_t		theMode		  = 1;
+	std::string	theChannel	  = "5C";
+	std::string	programName	  = "PPP-RTK-AdV";
+	uint8_t		theBand		  = BAND_III;
+	int16_t		ppmCorrection = 0;
+	#ifdef	HAVE_SDRPLAY
+	int16_t		GRdB		= 30;
+	int16_t		lnaState	= 2;
+	#else
+	int		    theGain		 = 5; // 10 35;	// scale = 0 .. 100
+	#endif
+	std::string	soundChannel = "default";
+	int16_t		latency		 = 10;
+	int16_t		timeSyncTime = 5;
+	int16_t		freqSyncTime = 10;
+	int16_t		progSyncTime = 5;
+	bool		autogain	 = true; // false;
+	int	opt;
+	struct sigaction sigact;
+	bandHandler	dabBand;
+	deviceHandler	*theDevice;
+	#ifdef	HAVE_WAVFILES
+	std::string	fileName;
+	#elif	HAVE_RAWFILES
+	std::string	fileName;
+	#elif HAVE_RTL_TCP
+	std::string	hostname = "127.0.0.1";		// default
+	int32_t		basePort = 1234;		// default
+	#endif
+	bool	err;
 
 	fprintf (stderr, "dab_cmdline V 1.0alfa example 5,\n \
 	                  Copyright 2017 J van Katwijk, Lazy Chair Computing\n");
 	timeSynced.	store (false);
-	timesyncSet.	store (false);
+	timesyncSet.store (false);
 	run.		store (false);
 
 	if (argc == 1) {
@@ -304,100 +317,107 @@ bool	err;
 	   exit (1);
 	}
 
-//	For file input we do not need options like Q, G and C,
-//	We do need an option to specify the filename
-#if	(defined (HAVE_WAVFILES) && defined (HAVE_RAWFILES))
-	while ((opt = getopt (argc, argv, "D:d:M:B:P:A:L:S:F:O:")) != -1) {
-#elif   HAVE_RTL_TCP
-	while ((opt = getopt (argc, argv, "D:d:M:B:C:P:G:A:L:S:H:QO:")) != -1) { // Arg H has to be included
-#else
-	while ((opt = getopt (argc, argv, "D:d:M:B:C:P:G:A:L:S:H:I:QO:")) != -1) {
-#endif
-	   switch (opt) {
-	      case 'D':
-	         freqSyncTime	= atoi (optarg);
-	         break;
+	//	For file input we do not need options like Q, G and C,
+	//	We do need an option to specify the filename
+	#if	(defined (HAVE_WAVFILES) && defined (HAVE_RAWFILES))
+		while ((opt = getopt (argc, argv, "D:d:M:B:P:A:L:S:F:O:")) != -1) {
+	#elif   HAVE_RTL_TCP
+		while ((opt = getopt (argc, argv, "D:d:M:B:C:P:G:A:L:S:H:I:Z:QO:")) != -1) { // Arg H/I/Z has to be included
+	#else
+		while ((opt = getopt (argc, argv, "D:d:M:B:C:P:G:A:L:S:H:I:QO:")) != -1) {
+	#endif
 
-	      case 'd':
-	         timeSyncTime	= atoi (optarg);
-	         break;
+	switch (opt) {
+		case 'D':
+			freqSyncTime	= atoi (optarg);
+			break;
 
-	      case 'M':
-	         theMode	= atoi (optarg);
-	         if (!((theMode == 1) || (theMode == 2) || (theMode == 4)))
-	            theMode = 1;
-	         break;
+		case 'd':
+			timeSyncTime	= atoi (optarg);
+			break;
 
-	      case 'B':
-	         theBand = std::string (optarg) == std::string ("L_BAND") ?
-	                                     L_BAND : BAND_III;
-	         break;
+		case 'M':
+			theMode	= atoi (optarg);
+			if (!((theMode == 1) || (theMode == 2) || (theMode == 4)))
+			theMode = 1;
+			break;
 
-	      case 'P':
-	         programName	= optarg;
-	         break;
+		case 'B':
+			theBand = std::string (optarg) == std::string ("L_BAND") ?
+										L_BAND : BAND_III;
+			break;
 
-	      case 'p':
-	         ppmCorrection	= atoi (optarg);
-	         break;
-#if defined (HAVE_WAVFILES) || defined (HAVE_RAWFILES)
-	      case 'F':
-	         fileName	= std::string (optarg);
-	         break;
-#else
-	      case 'C':
-	         theChannel	= std::string (optarg);
-	         break;
+		case 'P':
+			programName	= optarg;
+			break;
 
-#ifdef	HAVE_SDRPLAY
-	      case 'G':
-	         GRdB		= atoi (optarg);
-	         break;
+		case 'p':
+			ppmCorrection	= atoi (optarg);
+			break;
+		#if defined (HAVE_WAVFILES) || defined (HAVE_RAWFILES)
+		case 'F':
+			fileName	= std::string (optarg);
+			break;
+		#else
+		case 'C':
+			theChannel	= std::string (optarg);
+			break;
+		#endif
 
-	      case 'L':
-	         lnaState	= atoi (optarg);
-	         break;
+		#ifdef	HAVE_SDRPLAY
+		case 'G':
+			GRdB		= atoi (optarg);
+			break;
+		case 'L':
+			lnaState	= atoi (optarg);
+			break;
+		#else
+		case 'G':
+			theGain	= atoi (optarg);
+			break;
 
-#else
-	      case 'G':
-	         theGain	= atoi (optarg);
-	         break;
+		case 'L':
+			latency	= atoi (optarg);
+			break;
+		#endif
 
-	      case 'L':
-	         latency	= atoi (optarg);
-	         break;
-#endif
+		case 'Q':
+			autogain	= true;
+			break;
 
-	      case 'Q':
-	         autogain	= true;
-	         break;
+		#ifdef	HAVE_RTL_TCP
+		case 'H':
+			hostname	= std::string (optarg);
+			break;
 
-#ifdef	HAVE_RTL_TCP
-	      case 'H':
-	         hostname	= std::string (optarg);
-	         break;
+		case 'I':
+			basePort	= atoi (optarg);
+			break;
 
-	      case 'I':
-	         basePort	= atoi (optarg);
-	         break;
-#endif
-#endif
+		case 'Z':
+			rawFile		= fopen (optarg, "ab");
+			if (rawFile == NULL) {
+			   fprintf (stderr, "cannot open raw file %s\n", optarg);
+			   exit (1);
+			}
+			break;
+		#endif
 
-	      case 'O':
-	         soundOut	= new fileSink (std::string (optarg), &err);
-	         if (!err) {
-	            fprintf (stderr, "sorry, could not open file\n");
-	            exit (32);
-	         }
-	         break;
+		case 'O':
+			soundOut	= new fileSink (std::string (optarg), &err);
+			if (!err) {
+			fprintf (stderr, "sorry, could not open file\n");
+			exit (32);
+			}
+			break;
 
-	      case 'A':
-	         soundChannel	= optarg;
-	         break;
+		case 'A':
+			soundChannel	= optarg;
+			break;
 
-	      default:
-	         printOptions ();
-	         exit (1);
+		default:
+			printOptions ();
+			exit (1);
 	   }
 	}
 //
@@ -560,7 +580,12 @@ bool	err;
 	   if (ad. defined == pd. defined) { 
 	   	fprintf (stderr, ">>> %d\r\r\r\r\r", progSyncTime);
 	   	if (progSyncTime == 0) { 
-	   	   programName = programNames [0]; // Fallback to first program of ensemble
+	   	   fprintf (stderr, "no match for '%s'; services in ensemble:",
+	   	            programName. c_str ());
+	   	   for (size_t k = 0; k < programNames. size (); k++)
+	   	      fprintf (stderr, " '%s'", programNames [k]. c_str ());
+	   	   fprintf (stderr, "\n");
+	   	   sighandler (9);
 	   	   progSyncTime = 2;
 	   	}
 	   	sleep(1); 
@@ -610,7 +635,8 @@ void    printOptions (void) {
 	fprintf (stderr,
 "\n                          RTL_TCP server options\n\
 			  -H IP adress\n\
-	                  -I Port to connect to\n");
+	                  -I Port to connect to\n\
+	                  -Z file     append raw subchannel data to file\n");
 
 #endif
 }
@@ -669,6 +695,7 @@ int16_t	foundIndex	= -1;
 
 void	listener	(void) {
 	fprintf (stderr, "listener::run\n");
+	if (!isatty (STDIN_FILENO)) return;	// no keyboard in background mode
 	while (run. load ()) {
 	   char t = getchar ();
 	   message m;
