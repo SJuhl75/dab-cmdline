@@ -250,6 +250,8 @@ void	pcmHandler (int16_t *buffer, int size, int rate,
 static bool isStarted	= false;
 
 	(void)isStereo;
+	if (soundOut == nullptr)	// kein Audio konfiguriert (headless: nur Daten)
+	   return;
 	if (!isStarted) {
 	   soundOut	-> restart ();
 	   isStarted	= true;
@@ -286,7 +288,7 @@ int	main (int argc, char **argv) {
 	#else
 	int		    theGain		 = 5; // 10 35;	// scale = 0 .. 100
 	#endif
-	std::string	soundChannel = "default";
+	std::string	soundChannel;	// leer = kein Audio (nur mit -A <device>)
 	int16_t		latency		 = 10;
 	int16_t		timeSyncTime = 5;
 	int16_t		freqSyncTime = 10;
@@ -463,7 +465,7 @@ int	main (int argc, char **argv) {
 	   exit (1);
 	}
 //
-	if (soundOut == nullptr) {	// not bound to a file?
+	if (soundOut == nullptr && !soundChannel.empty ()) {	// Audio nur mit -A <device>
 	   soundOut	= new audioSink	(latency, soundChannel, &err);
 	   if (err) {
 	      fprintf (stderr, "DBG: no valid sound channel\n"); // , fatal\n");
