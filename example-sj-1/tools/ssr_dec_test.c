@@ -5,10 +5,15 @@
  * Decodern (input_rtcm3 -> decode_ssr1/2/3) und gibt je Nachricht Typ, TOW,
  * UDI, IOD, Anzahl aktualisierter Satelliten und die Korrekturwerte aus.
  *
- * Build:
- *   gcc -O1 -I /opt/GitHub/RTKLIB/src tools/ssr_dec_test.c \
- *       /opt/GitHub/RTKLIB/src/rtcm.c /opt/GitHub/RTKLIB/src/rtcm3.c \
- *       /opt/GitHub/RTKLIB/src/rtkcmn.c -lm -o /tmp/ssr_dec_test
+ * Build (WICHTIG: ohne -DENAGLO/-DENAGAL/-DENACMP/-DENAQZS sind
+ * NSATGLO/NSATGAL/NSATCMP = 0 und satno() liefert fuer diese Systeme 0):
+ *   gcc -O1 -DENAGPS -DENAGLO -DENAGAL -DENAQZS -DENACMP -DNFREQ=3 \
+ *       -I /opt/GitHub/RTKLIB/src tools/ssr_dec_test.c \
+ *       /opt/GitHub/RTKLIB/src/rtcm.c /opt/GitHub/RTKLIB/src/rtcm2.c \
+ *       /opt/GitHub/RTKLIB/src/rtcm3.c /opt/GitHub/RTKLIB/src/rtcm3e.c \
+ *       /opt/GitHub/RTKLIB/src/rtkcmn.c /opt/GitHub/RTKLIB/src/trace.c \
+ *       -lm -o /tmp/ssr_dec_test
+ * Fuer RTKLIB-Trace nach /tmp/ssr_trace.txt zusaetzlich -DTRACE setzen.
  * Usage: /tmp/ssr_dec_test [datei]
  *-----------------------------------------------------------------------------*/
 #include <stdio.h>
