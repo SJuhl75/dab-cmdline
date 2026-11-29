@@ -1371,6 +1371,47 @@ typedef struct {
 
 static ssrz_ssr_t g_ssr;
 
+/* MT 1057 (GPS) / 1063 (GLO) / 1240 (GAL) / 1252 (BDS): SSR Orbit */
+static void gen_ssr_orbit(int sys, int mt, FILE* f)
+{
+    std::vector<int> idx;
+    for (int k = 0; k < g_ssr.n_sat; k++) {
+        if (g_ssr.sat[k].sys == sys) idx.push_back(k);
+    }
+    if (idx.empty()) return;
+    int np, ni, nj;
+    switch (sys) {
+        case 1: np = 6; ni = 8;  nj = 0; break;   // GPS
+        case 2: np = 5; ni = 8;  nj = 0; break;   // GLONASS
+        case 3: np = 6; ni = 10; nj = 0; break;   // Galileo
+        case 6: np = 6; ni = 10; nj = 8; break;   // BDS
+        default: np = 6; ni = 8; nj = 0; break;
+    }
+    BitWriter bw;
+    bw.put((uint32_t)mt, 12);
+    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put(11, 4);                                        // UDI = 900 s
+    bw.put(0, 1);                                         // multiple message
+    bw.put(0, 1);                                         // satellite ref datum
+    bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
+    bw.put(0, 16);                                        // provider
+    bw.put(0, 4);                                         // solution
+    bw.put((uint32_t)idx.size(), 6);                      // number of satellites
+    for (int k : idx) {
+        const ssrz_sat_t& s = g_ssr.sat[k];
+        bw.put((uint32_t)(s.prn & ((1 << np) - 1)), np);
+        bw.put(0, ni);                                            // IODE
+        bw.put(0, nj);                                            // IODCRC
+        bw.put_s((int32_t)std::lround(s.orb[0] / 1e-4), 22);      // radial  [1e-4 m]
+        bw.put_s((int32_t)std::lround(s.orb[1] / 4e-4), 20);      // along   [4e-4 m]
+        bw.put_s((int32_t)std::lround(s.orb[2] / 4e-4), 20);      // cross   [4e-4 m]
+        bw.put_s(0, 21);                                          // dRadial [1e-6 m/s]
+        bw.put_s(0, 19);                                          // dAlong  [4e-6 m/s]
+        bw.put_s(0, 19);                                          // dCross  [4e-6 m/s]
+    }
+    write_rtcm_frame(bw.data, f);
+}
+
 /* MT 1058 (GPS) / 1064 (GLO) / 1241 (GAL) / 1253 (BDS): SSR Clock */
 static void gen_ssr_clock(int sys, int mt, FILE* f)
 {
@@ -2450,9 +2491,13 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                             if (!frtcm) frtcm = std::fopen("/tmp/ssr_rtcm.bin", "wb");
                             if (frtcm) {
                                 gen_ssr_clock(1, 1058, frtcm);   // GPS
+                                gen_ssr_orbit(1, 1057, frtcm);   // GPS Orbit
                                 gen_ssr_clock(2, 1064, frtcm);   // GLONASS
+                                gen_ssr_orbit(2, 1063, frtcm);   // GLONASS Orbit
                                 gen_ssr_clock(3, 1241, frtcm);   // Galileo
+                                gen_ssr_orbit(3, 1240, frtcm);   // Galileo Orbit
                                 gen_ssr_clock(6, 1253, frtcm);   // BDS
+                                gen_ssr_orbit(6, 1252, frtcm);   // BDS Orbit
                                 std::fflush(frtcm);
                             }
                         }
