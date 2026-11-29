@@ -1256,9 +1256,14 @@ static void read_zmb001(std::vector<uint8_t>& bits, int tag)
 /* ---------------------------------------------------------------------------
  * ZMB002 (Low Rate metadata): clock / orbit / velocity / code bias / phase bias
  * ------------------------------------------------------------------------- */
+struct sig_mask_t {
+    int gnss_mask = 0;                  // ZDF012
+    std::vector<uint32_t> sig_masks;    // ZDF019 per GNSS (bit 31 = signal 1)
+};
 struct signal_rb_def_t {
-    int gnss_mask = 0;          // ZDF012
-    int bin_size = 0;           // ZDF046
+    int gnss_mask = 0;                  // ZDF012
+    std::vector<uint32_t> sig_masks;    // ZDF019 per GNSS
+    int bin_size = 0;                   // ZDF046
 };
 struct lr_meta_t {
     bool valid = false;
@@ -1274,6 +1279,8 @@ struct lr_meta_t {
     int  cb_res_raw = 0;                        // ZDF070
     int  n_rb_cb = 0;
     std::vector<signal_rb_def_t> rb_cb;
+    sig_mask_t cb_ref;                          // code bias reference signals
+    sig_mask_t pb_sig;                          // phase bias signals
     int  pb_cr = 0, pb_bl = 0, pb_ofl = 0;      // ZDF071/072/073
     int  iono_flag = 0;                         // ZDF134
     std::vector<int> iod_len;                   // ZDB030 / ZDF199 (per GNSS 0..6)
@@ -1307,11 +1314,20 @@ static void read_zdb030(std::vector<uint8_t>& bits, int tag)
 }
 
 /* ZDB020 SSRZ Signal Bit Mask Block (Table 7.18): ZDF012 + ZDF019 per GNSS. */
-static void read_zdb020(std::vector<uint8_t>& bits, int* gnss_mask_out)
+static sig_mask_t read_zdb020(std::vector<uint8_t>& bits)
 {
-    int mask = fields(bits, 12);                              // ZDF012
-    skip_bits(bits, 32u * (size_t)popcount7(mask));           // ZDF019 per GNSS
-    if (gnss_mask_out) *gnss_mask_out = mask;
+    sig_mask_t sm;
+    sm.gnss_mask = fields(bits, 12);                              // ZDF012
+    for (int i = 0; i < 7; i++) {
+        if ((sm.gnss_mask >> (15 - i)) & 1) {
+            uint32_t m = 0;
+            for (int b = 0; b < 32; b++) {
+                m = (m << 1) | (uint32_t)fields(bits, -1, 1, -1);  // ZDF019 (32 bit)
+            }
+            sm.sig_masks.push_back(m);
+        }
+    }
+    return sm;
 }
 
 /* ZMB002 SSRZ Low Rate Metadata Message Block (Table 9.8). */
@@ -1359,12 +1375,14 @@ static void read_zmb002(std::vector<uint8_t>& bits, int tag)
     g_lr_meta.n_rb_cb = fields(bits, 45);                     // ZDF045
     for (int i = 0; i < g_lr_meta.n_rb_cb; i++) {
         signal_rb_def_t rb;
-        read_zdb020(bits, &rb.gnss_mask);                     // ZDB020
+        sig_mask_t sm = read_zdb020(bits);                    // ZDB020
+        rb.gnss_mask = sm.gnss_mask;
+        rb.sig_masks = sm.sig_masks;
         rb.bin_size = fields(bits, 46);                       // ZDF046
         g_lr_meta.rb_cb.push_back(rb);
     }
-    read_zdb020(bits, nullptr);                               // code bias ref signals
-    read_zdb020(bits, nullptr);                               // phase bias signals
+    g_lr_meta.cb_ref = read_zdb020(bits);                     // code bias ref signals
+    g_lr_meta.pb_sig = read_zdb020(bits);                     // phase bias signals
     g_lr_meta.pb_cr  = fields(bits, 71);                      // ZDF071
     g_lr_meta.pb_bl  = fields(bits, 72);                      // ZDF072
     g_lr_meta.pb_ofl = fields(bits, 73);                      // ZDF073
@@ -2016,9 +2034,66 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 }
                             }
                         }
-                        std::sort(cvals.begin(), cvals.end());
-                        fprintf(stderr, "ZM002 clock=%ld [%.4f..%.4f] orbit=%ld [%.4f..%.4f] nan=%ld rem=%zu\n",
-                                n_c, cmn, cmx, n_o, omn, omx, n_nan, msg_content_bits.size());
+                        /* ZDB004: code bias per GNSS / signal / satellite.
+                           n_para = sum over GNSS of satellites x effective
+                           signals (signal mask minus reference signal). */
+                        double cb_res0 = g_lr_meta.cb_res_raw * 1e-4;
+                        long n_cb = 0;
+                        for (const signal_rb_def_t& rb : g_lr_meta.rb_cb) {
+                            int p0 = rb.bin_size;
+                            long n_para = 0;
+                            for (int gi = 0; gi < 7; gi++) {
+                                if (!((rb.gnss_mask >> (15 - gi)) & 1)) continue;
+                                int pos = 0;
+                                for (int j = 0; j < gi; j++) if ((rb.gnss_mask >> (15 - j)) & 1) pos++;
+                                uint32_t sm = (pos < (int)rb.sig_masks.size()) ? rb.sig_masks[pos] : 0;
+                                int cnt = __builtin_popcount(sm);   // n_para uses all signals (no ref subtraction)
+                                if (cnt <= 0) continue;
+                                long nsat = 0;
+                                for (int id : g_lr_sv_ids) if (id / 1000 == gi + 1) nsat++;
+                                n_para += nsat * cnt;
+                            }
+                            if (n_para == 0) continue;
+                            int a = fields(msg_content_bits, 301);
+                            int b = fields(msg_content_bits, 302);
+                            int p = b + p0;
+                            double dx = cb_res0 * std::pow(2.0, a);
+                            for (long k = 0; k < n_para; k++) {
+                                int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                if (raw != std::numeric_limits<int_fast64_t>::min()) {
+                                    double v = dx * (double)raw;
+                                    (void)v;
+                                }
+                            }
+                            n_cb += n_para;
+                        }
+                        /* ZDB032: phase bias, per GNSS / satellite / signal.
+                           Each ZDB031 = ZDF310 flag, optional ZDF311 (pb_bl
+                           bits) and ZDF312 (PC(1,0)). */
+                        long n_pb = 0;
+                        for (int gi = 0; gi < 7; gi++) {
+                            if (!((g_lr_meta.pb_sig.gnss_mask >> (15 - gi)) & 1)) continue;
+                            int pos = 0;
+                            for (int j = 0; j < gi; j++) if ((g_lr_meta.pb_sig.gnss_mask >> (15 - j)) & 1) pos++;
+                            uint32_t sm = (pos < (int)g_lr_meta.pb_sig.sig_masks.size())
+                                              ? g_lr_meta.pb_sig.sig_masks[pos] : 0;
+                            int nsig = __builtin_popcount(sm);
+                            if (nsig == 0) continue;
+                            long nsat = 0;
+                            for (int id : g_lr_sv_ids) if (id / 1000 == gi + 1) nsat++;
+                            for (long s = 0; s < nsat; s++) {
+                                for (int k = 0; k < nsig; k++) {
+                                    int flag = fields(msg_content_bits, 310);
+                                    if (flag == 1) {
+                                        skip_bits(msg_content_bits, (size_t)std::max(0, g_lr_meta.pb_bl));
+                                        fields(msg_content_bits, -1, 1, 0);   // ZDF312 PC(1,0)
+                                    }
+                                    n_pb++;
+                                }
+                            }
+                        }
+                        fprintf(stderr, "ZM002 clock=%ld orbit=%ld cb=%ld pb=%ld nan=%ld rem=%zu\n",
+                                n_c, n_o, n_cb, n_pb, n_nan, msg_content_bits.size());
                     }
 
                     // dec_msg = CorrLr(msg_content, metadata);
