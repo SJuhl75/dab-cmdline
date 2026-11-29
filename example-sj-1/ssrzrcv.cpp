@@ -1059,6 +1059,8 @@ struct iono_meta_t {
 };
 static iono_meta_t g_iono_meta;
 static long g_lr_sv_count = 0;  // number of satellites in the valid ZM002 list
+static int  g_lr_tag = 0;       // ZDF020 tag of the last ZMB002 (1 or 2)
+static std::vector<int> g_lr_sv_ids; // satellites from ZDF018 (gnss*1000 + prn)
 
 static void skip_bits(std::vector<uint8_t>& bits, size_t n)
 {
@@ -1197,6 +1199,12 @@ static void MetaMsg(std::vector<uint8_t>& bits)
             read_zmb003_1(bits);
         } else if (md_type == 3 && zdf020 == 2) {
             read_zmb003_2(bits);
+        } else if (md_type == 2) {
+            /* ZMB002 (low rate metadata): only the tag is needed here. The
+               satellite list itself comes from ZM002 (ZDF018) using the GNSS
+               groups of ZMB011 (NavSysLow). The block is skipped by length. */
+            g_lr_tag = zdf020;
+            skip_bits(bits, (size_t)std::max(0, n_bits));
         } else {
             if (md_type == 4 || md_type == 3) {
                 fprintf(stderr, "ZMB%03d: unsupported tag %d\n", md_type, zdf020);
@@ -1637,14 +1645,36 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     }*/
                 } else if ((zdf002 == 1)) { // ZM002 && (metadata.md_gr != nullptr)) {
                     // SSRZ Low Rate Correction Message (ZM002)
-                    zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
-                    auto zdf005 = fields(msg_content_bits, 5);   // SSRZ Metadata IOD
-                    auto zdf006 = fields(msg_content_bits, 6);   // SSRZ Metadata Announcement Bit
-                    zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
-                    //auto zdf016 = fields(msg_content_bits, 16);  // Satellite Group List Bit Mask
-                    //auto zdf018 = fields(msg_content_bits, 18);  // Satellite Bit Mask
-                    //auto zdf309 = fields(msg_content_bits, 309); // SSRZ BE IOD
-                    // ZDB003 ...
+                    /* ZM002 header: ZDF050 comes before ZDF005/ZDF006 when the
+                       corresponding ZMB002 uses tag 2, and after them for tag 1
+                       (Table 8.3). */
+                    if (g_lr_tag == 2) {
+                        zdf050 = fields(msg_content_bits, 50);
+                    }
+                    int lr_iod = fields(msg_content_bits, 5);  // ZDF005 (u2)
+                    int lr_ann = fields(msg_content_bits, 6);  // ZDF006 announcement bit
+                    if (g_lr_tag != 2) {
+                        zdf050 = fields(msg_content_bits, 50);
+                    }
+                    int n_g = std::max(1, NavSysLow.numGroups);
+                    int grp = 0;
+                    for (int i = 0; i < n_g; i++) {
+                        grp = (grp << 1) | fields(msg_content_bits, 16, 1, -1); // ZDF016
+                    }
+                    /* ZDF018: per GNSS a satellite bit mask of maxSatID bits
+                       (bit 0 = PRN 1). The order of GNSS follows ZMB011. */
+                    g_lr_sv_ids.clear();
+                    for (size_t gi = 0; gi < NavSysLow.count; gi++) {
+                        int max_id = NavSysLow.elements[gi].maxSatID;
+                        for (int k = 0; k < max_id; k++) {
+                            int b = fields(msg_content_bits, 17, 1, -1);
+                            if (b) g_lr_sv_ids.push_back(NavSysLow.elements[gi].NavSysId * 1000 + (k + 1));
+                        }
+                    }
+                    g_lr_sv_count = (long)g_lr_sv_ids.size();
+                    fprintf(stderr, "ZM002 grp=%d iod=%d ann=%d tag=%d gnss=%zu n_sat=%ld rem=%zu\n",
+                            grp, lr_iod, lr_ann, g_lr_tag, NavSysLow.count, g_lr_sv_count,
+                            msg_content_bits.size());
 
                     // dec_msg = CorrLr(msg_content, metadata);
                     // corrections.update_lr(dec_msg);
