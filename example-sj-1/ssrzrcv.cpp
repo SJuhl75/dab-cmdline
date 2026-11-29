@@ -9,6 +9,12 @@
 #include <vector>
 #include <cstring>    // std::memcpy (float32 decoding)
 #include <mutex>
+#include <thread>          // NTRIP-Server
+#include <atomic>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <arpa/inet.h>
 #include <iomanip>  // Für std::hex und std::setw
 #include <fstream>  // For std::ofstream
 #include <chrono>
@@ -1299,6 +1305,67 @@ static rice_block_def_t read_zdb021(std::vector<uint8_t>& bits, int n_par)
 }
 
 /* ---------------------------------------------------------------------------
+ * NTRIP-Server (Port 5003): verteilt die erzeugten RTCM3-Frames live
+ * ------------------------------------------------------------------------- */
+static int g_ntrip_port = 5003;
+static std::vector<int> g_clients;
+static std::mutex g_cli_mtx;
+static std::atomic<bool> g_srv_stop{false};
+static std::thread g_srv_thread;
+
+static void ntrip_server_thread()
+{
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return;
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = INADDR_ANY;
+    a.sin_port = htons((uint16_t)g_ntrip_port);
+    if (bind(srv, (sockaddr*)&a, sizeof a) < 0) { close(srv); return; }
+    listen(srv, 4);
+    while (!g_srv_stop) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(srv, &fds);
+        timeval tv{0, 200000};
+        if (select(srv + 1, &fds, nullptr, nullptr, &tv) > 0) {
+            int c = accept(srv, nullptr, nullptr);
+            if (c < 0) continue;
+            char req[512] = {0};
+            (void)recv(c, req, sizeof req - 1, MSG_DONTWAIT);
+            const char* ok = "ICY 200 OK\r\nServer: ssrz2rtcm\r\n\r\n";
+            (void)send(c, ok, strlen(ok), MSG_NOSIGNAL);
+            std::lock_guard<std::mutex> lk(g_cli_mtx);
+            g_clients.push_back(c);
+        }
+    }
+    close(srv);
+}
+
+static void ntrip_broadcast(const uint8_t* buf, size_t len)
+{
+    std::lock_guard<std::mutex> lk(g_cli_mtx);
+    for (auto it = g_clients.begin(); it != g_clients.end(); ) {
+        ssize_t r = send(*it, buf, len, MSG_NOSIGNAL);
+        if (r < 0) {
+            close(*it);
+            it = g_clients.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void ntrip_start(int port)
+{
+    g_ntrip_port = port;
+    g_srv_thread = std::thread(ntrip_server_thread);
+    g_srv_thread.detach();
+}
+
+/* ---------------------------------------------------------------------------
  * RTCM3-Writer (Schritt 3) + SSR-Clock-Encoder (Schritt 4, MT 1058/1064/1241)
  * ------------------------------------------------------------------------- */
 struct BitWriter {
@@ -1343,6 +1410,9 @@ static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
     all.push_back((uint8_t)(crc >> 8));
     all.push_back((uint8_t)crc);
     std::fwrite(all.data(), 1, all.size(), f);
+    static bool srv_started = false;
+    if (!srv_started) { srv_started = true; ntrip_start(5003); }
+    ntrip_broadcast(all.data(), all.size());
 }
 
 #define SSRZ_MAXSAT 128
