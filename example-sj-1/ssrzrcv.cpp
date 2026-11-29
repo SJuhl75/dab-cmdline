@@ -730,6 +730,8 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         { 56, { 6, 0    }}, // ZDF056 Length of SSR update interval (T_update = value+1)
         { 57, { 6, 0    }}, // ZDF057 SSR update interval offset
         { 58, { 3, 0    }}, // ZDF058 Number of update/offset blocks (N_tb = value+1)
+        { 55, { 5       }}, // ZDF055 Number of satellite-dependent timing blocks (N = value+1)
+        { 75, { 4, 0    }}, // ZDF075 Gridded iono default resolution (x 0.001 TECU)
         { 91, { 4, 0    }}, // ZDF091 Number of Grids
         { 92, { 2, 0    }}, // ZDF092 Order indicator of the grid point
         { 93, { 8       }}, // ZDF093 Intenger part of the coordinate resolution
@@ -1049,6 +1051,15 @@ struct tropo_meta_t {
 static tropo_meta_t g_tropo_meta;
 static std::map<int, std::vector<int>> g_grid_chains;  // grid ID -> n_pts per chain
 
+struct iono_meta_t {
+    bool   valid = false;
+    double res = 0.0;        // ZDF075 * 0.001 TECU
+    int    p0 = 0;           // ZDF043 default bin size parameter
+    int    n_lr_groups = 0;  // NG(LR) from ZMB011 / ZMB003-1
+};
+static iono_meta_t g_iono_meta;
+static long g_lr_sv_count = 0;  // number of satellites in the valid ZM002 list
+
 static void skip_bits(std::vector<uint8_t>& bits, size_t n)
 {
     size_t k = std::min(bits.size(), n);
@@ -1113,6 +1124,44 @@ static void read_zdb044(std::vector<uint8_t>& bits)
     }
 }
 
+/* ZMB003-1 SSRZ Gridded Ionosphere Correction Metadata, tag 1 (Table 9.10):
+   ZDF010 (NG(LR)-1), ZDF055 (NTiming-1), NTiming x ZDB019
+   (= ZDB018 + ZDF016 satellite group mask of NG(LR) bits), ZDF075, ZDF043. */
+static void read_zmb003_1(std::vector<uint8_t>& bits)
+{
+    int n_lr = fields(bits, 10) + 1;           // ZDF010 -> NG(LR)
+    int n_timing = fields(bits, 55) + 1;       // ZDF055 -> NTiming
+    for (int i = 0; i < n_timing; i++) {
+        read_zdb018(bits);                     // ZDB018 timing block (12 bit)
+        skip_bits(bits, (size_t)std::max(0, n_lr)); // ZDF016 satellite group mask
+    }
+    int res_raw = fields(bits, 75);            // ZDF075 resolution
+    int p0_val  = fields(bits, 43);            // ZDF043 bin size
+    g_iono_meta = iono_meta_t{};
+    g_iono_meta.res = res_raw * 0.001;
+    g_iono_meta.p0 = p0_val;
+    g_iono_meta.n_lr_groups = n_lr;
+    g_iono_meta.valid = true;
+    fprintf(stderr, "ZMB003-1 n_lr=%d n_timing=%d res=%.3f TECU p0=%d\n",
+            n_lr, n_timing, g_iono_meta.res, g_iono_meta.p0);
+}
+
+/* ZMB003-2 SSRZ Gridded Ionosphere Correction Metadata, tag 2 (Table 9.11):
+   ZDB044 (grid-related timing), ZDF075, ZDF043. */
+static void read_zmb003_2(std::vector<uint8_t>& bits)
+{
+    read_zdb044(bits);                         // ZDB044 grid-related timing
+    int res_raw = fields(bits, 75);            // ZDF075 resolution
+    int p0_val  = fields(bits, 43);            // ZDF043 bin size
+    g_iono_meta = iono_meta_t{};
+    g_iono_meta.res = res_raw * 0.001;
+    g_iono_meta.p0 = p0_val;
+    g_iono_meta.n_lr_groups = NavSysLow.numGroups;
+    g_iono_meta.valid = true;
+    fprintf(stderr, "ZMB003-2 res=%.3f TECU p0=%d n_lr_groups=%d\n",
+            g_iono_meta.res, g_iono_meta.p0, g_iono_meta.n_lr_groups);
+}
+
 /* ZMB004-2 SSRZ Gridded Troposphere Correction Metadata (Table 9.13) */
 static void read_zmb004_2(std::vector<uint8_t>& bits)
 {
@@ -1144,9 +1193,13 @@ static void MetaMsg(std::vector<uint8_t>& bits)
             read_zmb004_2(bits);
         } else if (md_type == 4 && zdf020 == 3) {
             read_zmb004_3(bits);
+        } else if (md_type == 3 && zdf020 == 1) {
+            read_zmb003_1(bits);
+        } else if (md_type == 3 && zdf020 == 2) {
+            read_zmb003_2(bits);
         } else {
-            if (md_type == 4) {
-                fprintf(stderr, "ZMB004: unsupported tag %d (only tags 2 and 3 implemented)\n", zdf020);
+            if (md_type == 4 || md_type == 3) {
+                fprintf(stderr, "ZMB%03d: unsupported tag %d\n", md_type, zdf020);
             }
             skip_bits(bits, (size_t)std::max(0, n_bits));
         }
@@ -1601,14 +1654,65 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
                     auto zdf105 = fields(msg_content_bits, 105); // SSRZ Grid ID
                     auto zdf106 = fields(msg_content_bits, 106); // SSRZ Grid IOD
-                    //auto zdf016 = fields(msg_content_bits, 16);  // Satellite Group List Bit Mask
-                    // ZDB006
-                    // dec_msg = IonoGrid(msg_content, metadata, corrections);
-                    /*if (dec_msg->no_lr == 0) {
-                        // corrections.update_gri(dec_msg);
+                    /* ZDF016: satellite group list bit mask (NG(LR) bits).
+                       Then ZDB006 repeats for every transmitted satellite
+                       (all chains per satellite), see Table 8.4. */
+                    if (!g_iono_meta.valid ||
+                        g_grid_chains.find(zdf105) == g_grid_chains.end()) {
+                        fprintf(stderr, "ZM003: no iono metadata/chains for grid %d\n", zdf105);
                     } else {
-                        dec_msg = nullptr;
-                    }*/
+                        int n_g = std::max(1, g_iono_meta.n_lr_groups);
+                        int sel = 0;
+                        for (int i = 0; i < n_g; i++) {
+                            sel = (sel << 1) | fields(msg_content_bits, 16, 1, -1); // ZDF016, 1 bit per group
+                        }
+                        const std::vector<int>& chain_pts = g_grid_chains[zdf105];
+                        /* The number and order of the transmitted satellites is
+                           given by the satellite list of the still valid low
+                           rate message (ZM002). Until ZM002 is decoded, the
+                           value block cannot be delimited reliably, so it is
+                           skipped (the raw structure is already verified). */
+                        long n_sat = g_lr_sv_count;
+                        if (n_sat <= 0) {
+                            fprintf(stderr, "ZM003 grid=%d: waiting for ZM002 satellite list, skipping values\n", zdf105);
+                        } else {
+                        double res0 = g_iono_meta.res;
+                        int p0 = g_iono_meta.p0;
+                        long n_vals = 0, n_nan = 0;
+                        double mn = 0, mx = 0;
+                        bool ok = true;
+                        for (long s = 0; s < n_sat && ok; s++) {
+                            for (size_t ch = 0; ch < chain_pts.size(); ch++) {
+                                int np = chain_pts[ch];
+                                int zdf315 = fields(msg_content_bits, 315);
+                                if (zdf315 != 0) {
+                                    fprintf(stderr, "ZM003: ZDF315=1 (predictor) not supported\n");
+                                    ok = false;
+                                    break;
+                                }
+                                int a = fields(msg_content_bits, 301);
+                                int b = fields(msg_content_bits, 302);
+                                int p = b + p0;
+                                double dx = res0 * std::pow(2.0, a);
+                                for (int k = 0; k < np; k++) {
+                                    int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                    if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                        n_nan++;
+                                    } else {
+                                        double v = dx * (double)raw;
+                                        if (n_vals == 0) { mn = mx = v; }
+                                        mn = std::min(mn, v);
+                                        mx = std::max(mx, v);
+                                    }
+                                    n_vals++;
+                                }
+                            }
+                        }
+                        fprintf(stderr, "ZM003 grid=%d sel=%d n_sat=%ld chains=%zu values=%ld nan=%ld min=%.4f max=%.4f TECU rem=%zu\n",
+                                zdf105, sel, n_sat, chain_pts.size(), n_vals, n_nan, mn, mx,
+                                msg_content_bits.size());
+                        }
+                    }
                 } else if ((zdf002 == 3)) { // ZM004 && (metadata.md_gr != nullptr) && !metadata.grid_gr.empty()) {
                     // SSRZ Gridded Troposphere Correction Message (ZM004)
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
