@@ -1237,8 +1237,38 @@ static void read_zmb003_2(std::vector<uint8_t>& bits)
 }
 
 /* ---------------------------------------------------------------------------
- * ZMB001 (High Rate metadata) / ZDB021 (satellite parameter rice block def.)
+ * Tabelle 10.3: SSRZ-Signalindex -> RINEX-3-Code (Index = Bit im ZDF019-Maske)
  * ------------------------------------------------------------------------- */
+static const char* const r3_code[7][32] = {
+    /* G (GPS) */
+    {"1C","1P","1W","","","2C","2D","2S","2L","2X","2P","2W","","","5I","5Q",
+     "5X","1S","1L","1X","","","","","","","","","","","",""},
+    /* R (GLONASS) */
+    {"1C","1P","2C","2P","4A","4B","4X","6A","6B","6X","3I","3Q","3X","","","",
+     "","","","","","","","","","","","","","","",""},
+    /* E (Galileo) */
+    {"1A","1B","1C","1X","1Z","5I","5Q","5X","7I","7Q","7X","8I","8Q","8X","6A","6B",
+     "6C","6X","6Z","","","","","","","","","","","","",""},
+    /* J (QZSS) */
+    {"1C","1S","1L","2S","2L","2X","5I","5Q","5X","6S","6L","6X","1X","","","",
+     "","","","","","","","","","","","","","","",""},
+    /* S (SBAS) */
+    {"1C","5I","5Q","5X","","","","","","","","","","","","",
+     "","","","","","","","","","","","","","","",""},
+    /* C (BDS) */
+    {"2I","2Q","2X","6I","6Q","6X","7I","7Q","7X","1D","1P","1X","1A","1N","5D","5P",
+     "5X","7D","7P","7Z","8D","8P","8X","","","","","","","","",""},
+    /* I (NavIC) */
+    {"","","","","","","","","","","","","","","","",
+     "","","","","","","","","","","","","","","",""}
+};
+
+static const char* r3_signal_name(int gnss_id, int bit)
+{
+    int idx = gnss_id - 1;                 // Table 10.1: 1..7
+    if (idx < 0 || idx >= 7 || bit < 0 || bit >= 32) return "";
+    return r3_code[idx][bit];
+}
 struct rice_block_def_t {
     int gnss_mask = 0;          // ZDF012, bit (16 - NavSysId) set = GNSS present
     std::vector<int> bins;      // ZDF043 per parameter
@@ -1267,6 +1297,35 @@ static rice_block_def_t read_zdb021(std::vector<uint8_t>& bits, int n_par)
     }
     return rb;
 }
+
+/* ---------------------------------------------------------------------------
+ * Zwischenmodell fuer den RTCM3-SSR-Encoder (siehe RTCM3_SSR_KICKOFF.md)
+ * ------------------------------------------------------------------------- */
+#define SSRZ_MAXSAT 128
+#define SSRZ_MAXSIG 32
+
+typedef struct {
+    int    sys = 0;                 // Table 10.1: 1..7
+    int    prn = 0;
+    double clk = 0.0;               // C0 [m]
+    double clk_drift = 0.0;         // C1 [m/s]
+    double orb[3] = {0, 0, 0};      // radial, along, cross [m]
+    double cb[SSRZ_MAXSIG];         // code bias [m], index = signal bit
+    double pb[SSRZ_MAXSIG];         // phase bias [m]
+    int    pb_cont[SSRZ_MAXSIG];
+    bool   has_cb[SSRZ_MAXSIG] = {false};
+    bool   has_pb[SSRZ_MAXSIG] = {false};
+} ssrz_sat_t;
+
+typedef struct {
+    bool valid = false;
+    int  iod = 0;                   // ZDF005 / ZDF309
+    int  t15 = 0;                   // ZDF050 (15-min)
+    int  n_sat = 0;
+    ssrz_sat_t sat[SSRZ_MAXSAT];
+} ssrz_ssr_t;
+
+static ssrz_ssr_t g_ssr;
 
 /* ZMB001 SSRZ High Rate Metadata Message Block (Table 9.7). Only the parts
    needed for ZDB003 are decoded; the remaining fields are skipped via the
@@ -2059,6 +2118,16 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                         long n_c = 0, n_o = 0, n_nan = 0;
                         double cmn = 0, cmx = 0, omn = 0, omx = 0;
                         std::vector<double> cvals;
+                        /* Zwischenmodell initialisieren (Satellitenliste). */
+                        g_ssr = ssrz_ssr_t{};
+                        g_ssr.valid = true;
+                        g_ssr.iod = lr_iod;
+                        g_ssr.t15 = zdf050;
+                        g_ssr.n_sat = (int)std::min<size_t>(g_lr_sv_ids.size(), SSRZ_MAXSAT);
+                        for (int k = 0; k < g_ssr.n_sat; k++) {
+                            g_ssr.sat[k].sys = g_lr_sv_ids[k] / 1000;
+                            g_ssr.sat[k].prn = g_lr_sv_ids[k] % 1000;
+                        }
                         for (int ci = 0; ci < g_lr_meta.n_lr_clk &&
                                          ci < (int)g_lr_meta.clk_res_raw.size(); ci++) {
                             double res0 = g_lr_meta.clk_res_raw[ci] * 1e-4;
@@ -2084,6 +2153,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                         cmn = std::min(cmn, v);
                                         cmx = std::max(cmx, v);
                                         cvals.push_back(v);
+                                        if (ci == 0 && k < (size_t)g_ssr.n_sat) g_ssr.sat[k].clk = v;
                                     }
                                     n_c++;
                                 }
@@ -2113,6 +2183,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                         if (n_o == 0) { omn = omx = v; }
                                         omn = std::min(omn, v);
                                         omx = std::max(omx, v);
+                                        if (oi < 3 && k < (size_t)g_ssr.n_sat) g_ssr.sat[k].orb[oi] = v;
                                     }
                                     n_o++;
                                 }
@@ -2158,29 +2229,45 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 int pos = 0;
                                 for (int j = 0; j < gi; j++) if ((rb.gnss_mask >> (15 - j)) & 1) pos++;
                                 uint32_t sm = (pos < (int)rb.sig_masks.size()) ? rb.sig_masks[pos] : 0;
-                                int cnt = __builtin_popcount(sm);   // n_para uses all signals (no ref subtraction)
-                                if (cnt <= 0) continue;
                                 long nsat = 0;
                                 for (int id : g_lr_sv_ids) if (id / 1000 == gi + 1) nsat++;
-                                n_para += nsat * cnt;
+                                n_para += nsat * __builtin_popcount(sm);
                             }
                             if (n_para == 0) continue;
                             int a = fields(msg_content_bits, 301);
                             int b = fields(msg_content_bits, 302);
                             int p = b + p0;
                             double dx = cb_res0 * std::pow(2.0, a);
-                            for (long k = 0; k < n_para; k++) {
-                                int_fast64_t raw = ZDB001(msg_content_bits, p);
-                                if (raw != std::numeric_limits<int_fast64_t>::min()) {
-                                    double v = dx * (double)raw;
-                                    (void)v;
+                            for (int gi = 0; gi < 7; gi++) {
+                                if (!((rb.gnss_mask >> (15 - gi)) & 1)) continue;
+                                int pos = 0;
+                                for (int j = 0; j < gi; j++) if ((rb.gnss_mask >> (15 - j)) & 1) pos++;
+                                uint32_t sm = (pos < (int)rb.sig_masks.size()) ? rb.sig_masks[pos] : 0;
+                                std::vector<size_t> sidx;
+                                for (size_t k = 0; k < g_lr_sv_ids.size(); k++)
+                                    if (g_lr_sv_ids[k] / 1000 == gi + 1) sidx.push_back(k);
+                                if (sidx.empty()) continue;
+                                for (int bit = 0; bit < 32; bit++) {
+                                    if (!((sm >> (31 - bit)) & 1)) continue;  // MSB-first
+                                    for (size_t k : sidx) {
+                                        int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                        if (raw != std::numeric_limits<int_fast64_t>::min()) {
+                                            double v = dx * (double)raw;
+                                            if (k < (size_t)g_ssr.n_sat) {
+                                                g_ssr.sat[k].cb[bit] = v;
+                                                g_ssr.sat[k].has_cb[bit] = true;
+                                            }
+                                        }
+                                        n_cb++;
+                                    }
                                 }
                             }
-                            n_cb += n_para;
                         }
                         /* ZDB032: phase bias, per GNSS / satellite / signal.
                            Each ZDB031 = ZDF310 flag, optional ZDF311 (pb_bl
                            bits) and ZDF312 (PC(1,0)). */
+                        double pb_res = (g_lr_meta.pb_bl >= 0 && g_lr_meta.pb_bl < 32)
+                                            ? (double)g_lr_meta.pb_cr / std::pow(2.0, g_lr_meta.pb_bl) : 0.0;
                         long n_pb = 0;
                         for (int gi = 0; gi < 7; gi++) {
                             if (!((g_lr_meta.pb_sig.gnss_mask >> (15 - gi)) & 1)) continue;
@@ -2188,16 +2275,24 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                             for (int j = 0; j < gi; j++) if ((g_lr_meta.pb_sig.gnss_mask >> (15 - j)) & 1) pos++;
                             uint32_t sm = (pos < (int)g_lr_meta.pb_sig.sig_masks.size())
                                               ? g_lr_meta.pb_sig.sig_masks[pos] : 0;
-                            int nsig = __builtin_popcount(sm);
-                            if (nsig == 0) continue;
-                            long nsat = 0;
-                            for (int id : g_lr_sv_ids) if (id / 1000 == gi + 1) nsat++;
-                            for (long s = 0; s < nsat; s++) {
-                                for (int k = 0; k < nsig; k++) {
+                            std::vector<size_t> sidx;
+                            for (size_t k = 0; k < g_lr_sv_ids.size(); k++)
+                                if (g_lr_sv_ids[k] / 1000 == gi + 1) sidx.push_back(k);
+                            if (sidx.empty()) continue;
+                            for (int bit = 0; bit < 32; bit++) {
+                                if (!((sm >> (31 - bit)) & 1)) continue;
+                                for (size_t k : sidx) {
                                     int flag = fields(msg_content_bits, 310);
                                     if (flag == 1) {
-                                        skip_bits(msg_content_bits, (size_t)std::max(0, g_lr_meta.pb_bl));
-                                        fields(msg_content_bits, -1, 1, 0);   // ZDF312 PC(1,0)
+                                        uint32_t val = 0;
+                                        for (int b = 0; b < 16 && b < g_lr_meta.pb_bl; b++)
+                                            val = (val << 1) | (uint32_t)fields(msg_content_bits, -1, 1, -1);
+                                        int cont = fields(msg_content_bits, -1, 1, 0);   // ZDF312
+                                        if (k < (size_t)g_ssr.n_sat) {
+                                            g_ssr.sat[k].pb[bit] = (double)val * pb_res;
+                                            g_ssr.sat[k].pb_cont[bit] = cont;
+                                            g_ssr.sat[k].has_pb[bit] = true;
+                                        }
                                     }
                                     n_pb++;
                                 }
@@ -2234,6 +2329,49 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                         }
                         fprintf(stderr, "ZM002 clock=%ld orbit=%ld vel=%ld cb=%ld pb=%ld gsi=%ld nan=%ld rem=%zu\n",
                                 n_c, n_o, n_v, n_cb, n_pb, n_gsi, n_nan, msg_content_bits.size());
+                        /* CSV-Dump des Zwischenmodells (Schnittstelle zum Encoder). */
+                        if (g_ssr.valid) {
+                            static FILE* fssr = nullptr;
+                            if (!fssr) {
+                                fssr = std::fopen("/tmp/ssr_dump.csv", "w");
+                                if (fssr) {
+                                    std::fprintf(fssr, "t15,iod,sys,prn,clk,rad,atr,ctr,cb_signals,pb_signals\n");
+                                }
+                            }
+                            if (fssr) {
+                                static const char sysc[8] = "GREJSCI";
+                                for (int k = 0; k < g_ssr.n_sat; k++) {
+                                    const ssrz_sat_t& s = g_ssr.sat[k];
+                                    std::string cbs, pbs;
+                                    for (int b = 0; b < 32; b++) {
+                                        if (s.has_cb[b]) {
+                                            const char* nm = r3_signal_name(s.sys, b);
+                                            if (nm && *nm) {
+                                                char buf[48];
+                                                std::snprintf(buf, sizeof buf, "%s=%.4f;", nm, s.cb[b]);
+                                                cbs += buf;
+                                            }
+                                        }
+                                    }
+                                    for (int b = 0; b < 32; b++) {
+                                        if (s.has_pb[b]) {
+                                            const char* nm = r3_signal_name(s.sys, b);
+                                            if (nm && *nm) {
+                                                char buf[48];
+                                                std::snprintf(buf, sizeof buf, "%s=%.5f;", nm, s.pb[b]);
+                                                pbs += buf;
+                                            }
+                                        }
+                                    }
+                                    std::fprintf(fssr, "%d,%d,%c,%d,%.4f,%.5f,%.5f,%.5f,%s,%s\n",
+                                                 g_ssr.t15, g_ssr.iod,
+                                                 (s.sys >= 1 && s.sys <= 7) ? sysc[s.sys - 1] : '?',
+                                                 s.prn, s.clk, s.orb[0], s.orb[1], s.orb[2],
+                                                 cbs.c_str(), pbs.c_str());
+                                }
+                                std::fflush(fssr);
+                            }
+                        }
                     }
 
                     // dec_msg = CorrLr(msg_content, metadata);
