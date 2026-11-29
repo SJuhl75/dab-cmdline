@@ -742,6 +742,15 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         { 72, { 5, 0    }}, // ZDF072 Phase bias bitfield length
         { 73, { 5, 0    }}, // ZDF073 Maximum number of continuity/overflow bits
         { 74, { 4, 0    }}, // ZDF074 Satellite-dependent global iono default resolution
+        { 81, { 4, 0    }}, // ZDF081 Global VTEC default resolution (x 0.001 TECU)
+        { 82, { 8, 0    }}, // ZDF082 Global VTEC default resolution (x 1e-5 TECU)
+        {114, {32       }}, // ZDF114 Integer model parameter
+        {115, {32       }}, // ZDF115 Float model parameter
+        {129, { 2, 1    }}, // ZDF129 SSRZ encoder type (PC(2,1))
+        {130, { 2, 0    }}, // ZDF130 Number of ionospheric layers (value + 1)
+        {131, {10, 0    }}, // ZDF131 Height of ionospheric layer [km]
+        {132, { 6, 0    }}, // ZDF132 Spherical harmonics degree
+        {133, { 6, 0    }}, // ZDF133 Spherical harmonics order
         {134, { 1       }}, // ZDF134 Satellite-dependent global iono correction flag
         { 46, { 2, 0    }}, // ZDF046 Default Bin Size Parameter of encoded Signal Bias
         { 47, { 99      }}, // ZDF047 SSRZ Parameter List Bit Mask (n0 set by context)
@@ -912,8 +921,26 @@ int_fast64_t ZDB001(std::vector<uint8_t>& bits, size_t binsize_p, bool dbug = fa
     return int_val;
 }
 
-/**
- * @brief Decodes Satellite Group Definition blocks based on the provided block type and bitstream.
+/* ZDB062 SSRZ Global VTEC Rice-encoded integer value (Table 7.41).
+   Bit order differs from ZDB001: quotient q, sign s, remainder r. */
+int_fast64_t ZDB062(std::vector<uint8_t>& bits, int binsize_p, bool dbug = false)
+{
+    if (binsize_p < 0) binsize_p = 0;
+    if (binsize_p > 30) binsize_p = 30;
+    int_fast64_t q = fields(bits, 304, -1, -1, -1, dbug);   // ZDF304 quotient (unary)
+    int s          = fields(bits, 303, -1, -1, -1, dbug);   // ZDF303 sign (+1/-1)
+    int_fast64_t r = fields(bits, 305, binsize_p, -1, -1, dbug); // ZDF305 remainder
+
+    int_fast64_t mag = (1LL << binsize_p) * q + r;
+    if (s < 0 && mag == 0) return std::numeric_limits<int_fast64_t>::min();
+    int_fast64_t v = s * mag;
+    if (dbug) fprintf(stderr, "ZDB062 p=%d m=s*(2^p*q+r)=%d*(%lld*%lld+%lld)=%lld\n",
+                      binsize_p, s, (long long)(1LL << binsize_p), (long long)q,
+                      (long long)r, (long long)v);
+    return v;
+}
+
+/* Decodes Satellite Group Definition blocks (ZDB017).
  *
  * This function processes the input bitstream to extract information about active navigation systems,
  * their maximum satellite IDs, and satellite bit masks. It supports different decoding modes such as
@@ -1089,6 +1116,26 @@ struct iono_meta_t {
     int    n_lr_groups = 0;  // NG(LR) from ZMB011 / ZMB003-1
 };
 static iono_meta_t g_iono_meta;
+
+/* ZMB006: metadata for the global VTEC spherical harmonics (ZM006). */
+#define SSRZ_VTEC_MAXLAYERS 4
+struct vtec_meta_layer_t {
+    double hgt_km = 0.0;     // ZDF131 / ZDB060 float parameter
+    int    n_deg  = 0;       // ZDF132 / ZDB060 integer parameter
+    int    m_ord  = 0;       // ZDF133 / ZDB060 integer parameter
+};
+struct vtec_meta_t {
+    bool   valid = false;
+    int    tag = 0;          // ZDF020 (2, 3 or 4)
+    int    enc_type = 0;     // ZDF129 (0 = raw, 1 = Rice)
+    int    udint = 0;        // ZDF053 / ZDF056 update interval [s]
+    double res = 0.0;        // ZDF081 * 1e-3 or ZDF082 * 1e-5 [TECU]
+    int    n_vtec = 0;       // total number of coefficients
+    int    n_layers = 0;
+    vtec_meta_layer_t layer[SSRZ_VTEC_MAXLAYERS];
+};
+static vtec_meta_t g_vtec_meta;
+
 static long g_lr_sv_count = 0;  // number of satellites in the valid ZM002 list
 static int  g_lr_tag = 0;       // ZDF020 tag of the last ZMB002 (1 or 2)
 static std::vector<int> g_lr_sv_ids; // satellites from ZDF018 (gnss*1000 + prn)
@@ -1100,10 +1147,11 @@ static void skip_bits(std::vector<uint8_t>& bits, size_t n)
 }
 
 /* ZDB018 SSRZ Timing Block (Table 7.16): ZDF053 + ZDF054 */
-static void read_zdb018(std::vector<uint8_t>& bits)
+static std::pair<int, int> read_zdb018(std::vector<uint8_t>& bits)
 {
-    fields(bits, 53);                          // length of SSR update interval [s]
-    fields(bits, 54);                          // offset of SSR update interval [s]
+    int ui  = fields(bits, 53);                // length of SSR update interval [s]
+    int off = fields(bits, 54);                // offset of SSR update interval [s]
+    return std::make_pair(ui, off);
 }
 
 /* Python helper compute_order_list(): number of combined order m+l blocks. */
@@ -1139,8 +1187,10 @@ static float read_f32(std::vector<uint8_t>& bits)
 struct zdb060_t {
     int n_int = 0;
     int32_t int0 = 0;
+    std::vector<int32_t> int_mp;               // all ZDF114 values
     int n_flt = 0;
     float flt0 = 0.0f;
+    std::vector<float> flt_mp;                 // all ZDF115 values
 };
 
 /* ZDB060 SSRZ Model Parameters Block (Table 15.1) with decoded values
@@ -1153,11 +1203,13 @@ static zdb060_t read_zdb060(std::vector<uint8_t>& bits)
     r.n_int = fields(bits, 112);               // number of integer parameters
     for (int i = 0; i < r.n_int; i++) {
         int32_t v = read_s32(bits);            // ZDF114
+        r.int_mp.push_back(v);
         if (i == 0) r.int0 = v;
     }
     r.n_flt = fields(bits, 113);               // number of float parameters
     for (int i = 0; i < r.n_flt; i++) {
         float v = read_f32(bits);              // ZDF115
+        r.flt_mp.push_back(v);
         if (i == 0) r.flt0 = v;
     }
     return r;
@@ -1473,7 +1525,8 @@ static uint32_t crc24q(const uint8_t* buf, size_t len)
     return crc & 0xFFFFFFu;
 }
 
-static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
+/* Kompletter RTCM3-Rahmen (D3 len payload CRC24Q), ohne I/O. */
+static std::vector<uint8_t> build_rtcm_frame(const std::vector<uint8_t>& payload)
 {
     size_t len = payload.size();
     std::vector<uint8_t> all;
@@ -1486,6 +1539,12 @@ static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
     all.push_back((uint8_t)(crc >> 16));
     all.push_back((uint8_t)(crc >> 8));
     all.push_back((uint8_t)crc);
+    return all;
+}
+
+static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
+{
+    std::vector<uint8_t> all = build_rtcm_frame(payload);
     std::fwrite(all.data(), 1, all.size(), f);
     ssrz_start_ntrip();
     ntrip_broadcast(all.data(), all.size());
@@ -1516,6 +1575,55 @@ typedef struct {
 } ssrz_ssr_t;
 
 static ssrz_ssr_t g_ssr;
+
+/* ZM006: global VTEC spherical harmonic coefficients (TECU). */
+struct ssrz_vtec_layer_t {
+    double hgt_km = 0.0;                    // ionospheric layer height
+    int    n_deg = 0;                       // spherical harmonic degree N
+    int    m_ord = 0;                       // spherical harmonic order M
+    std::vector<double> cos_coeff;          // order-major: m=0..M, n=m..N
+    std::vector<double> sin_coeff;          // order-major: m=1..M, n=m..N
+};
+struct ssrz_vtec_t {
+    bool   valid = false;
+    int    t15 = 0;                         // ZDF050
+    int    epoch = 0;                       // GPS TOW at reception
+    int    udint = 0;                       // ZMB006 update interval [s]
+    double res = 0.0;                       // TECU per integer step
+    int    bin_p = 0;                       // 10 + ZDF331
+    int    n_vtec = 0;                      // number of coefficients
+    int    n_layers = 0;
+    ssrz_vtec_layer_t layer[SSRZ_VTEC_MAXLAYERS];
+};
+static ssrz_vtec_t g_vtec;
+
+/* Coefficient index in the ZM006/4076 order: for each order m, degrees
+   n = m..N. cos: starts at m=0, sin: starts at m=1. */
+static int vtec_cos_index(int n, int m, int n_deg)
+{
+    int idx = 0;
+    for (int mm = 0; mm < m; mm++) idx += n_deg - mm + 1;
+    return idx + (n - m);
+}
+static int vtec_sin_index(int n, int m, int n_deg)
+{
+    int idx = 0;
+    for (int mm = 1; mm < m; mm++) idx += n_deg - mm + 1;
+    return idx + (n - m);
+}
+static double vtec_cos(const ssrz_vtec_layer_t& l, int n, int m)
+{
+    if (n > l.n_deg || m > l.m_ord || n < m) return 0.0;
+    int i = vtec_cos_index(n, m, l.n_deg);
+    return (i >= 0 && i < (int)l.cos_coeff.size()) ? l.cos_coeff[i] : 0.0;
+}
+static double vtec_sin(const ssrz_vtec_layer_t& l, int n, int m)
+{
+    if (n > l.n_deg || m > l.m_ord || m < 1 || n < m) return 0.0;
+    int i = vtec_sin_index(n, m, l.n_deg);
+    return (i >= 0 && i < (int)l.sin_coeff.size()) ? l.sin_coeff[i] : 0.0;
+}
+
 static int ssr_tow() { return (g_gps_tow >= 0) ? g_gps_tow : (g_ssr.t15 * 900) % 604800; }
 
 /* RTCM-Signalreihenfolge (RTKLIB ssr_sig_gps) - Basis fuer das SSRZ->RTCM-Mapping */
@@ -1669,6 +1777,89 @@ static void gen_ssr_clock(int sys, int mt, FILE* f)
     }
     write_rtcm_frame(bw.data, f);
 }
+
+/* RTCM/IGS-SSR update interval index (IDF004) for a length in seconds. */
+static int ssr_udi_index(int seconds)
+{
+    static const int tab[16] = {1, 2, 5, 10, 15, 30, 60, 120,
+                                240, 300, 600, 900, 1800, 3600, 7200, 10800};
+    if (seconds <= 0) return 0;
+    int best = 0;
+    for (int i = 0; i < 16; i++) {
+        if (std::abs(tab[i] - seconds) < std::abs(tab[best] - seconds)) best = i;
+    }
+    return best;
+}
+
+/* VTEC-Korrektur als IGS-SSR-Nachricht 4076 / Subtype 201 (sphärische
+   Harmonische). ZM006 überträgt Koeffizienten, kein VTEC-Gitter; 4076 ist
+   daher die 1:1-Abbildung. (1265-1270 sind in RTKLIB Phase-Biases,
+   1264 ist das VTEC-Gitter.) */
+static bool put_ssr_vtec(BitWriter& bw)
+{
+    if (!g_vtec.valid || g_vtec.n_layers < 1) return false;
+    int nlay = std::min(g_vtec.n_layers, SSRZ_VTEC_MAXLAYERS);
+
+    bw.put(4076, 12);                                     // DF002
+    bw.put(1, 3);                                         // IDF001 IGS SSR version
+    bw.put(201, 8);                                       // IDF002 subtype (sph. harmonics)
+    bw.put((uint32_t)((g_vtec.epoch > 0 ? g_vtec.epoch : ssr_tow()) % 604800), 20); // IDF003
+    bw.put((uint32_t)ssr_udi_index(g_vtec.udint), 4);     // IDF004 update interval
+    bw.put(0, 1);                                         // IDF005 multiple message
+    bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IDF007 IOD SSR
+    bw.put(0, 16);                                        // IDF008 provider
+    bw.put(0, 4);                                         // IDF009 solution
+    bw.put(0, 9);                                         // IDF041 VTEC quality
+    bw.put((uint32_t)(nlay - 1), 2);                      // IDF035 layers - 1
+
+    for (int i = 0; i < nlay; i++) {
+        const ssrz_vtec_layer_t& l = g_vtec.layer[i];
+        int hgt = (int)std::lround(l.hgt_km / 10.0);      // IDF036 [10 km]
+        if (hgt < 0) hgt = 0;
+        if (hgt > 255) hgt = 255;
+        int nd = l.n_deg;
+        int mo = l.m_ord;
+        if (nd < 1) nd = 1;                               // IDF037 min 1
+        if (nd > 16) nd = 16;                             // IDF037 max 16
+        if (mo < 1) mo = 1;                               // IDF038 min 1
+        if (mo > nd) mo = nd;
+        bw.put((uint32_t)hgt, 8);                         // IDF036 height
+        bw.put((uint32_t)(nd - 1), 4);                    // IDF037 degree - 1
+        bw.put((uint32_t)(mo - 1), 4);                    // IDF038 order - 1
+
+        /* IDF039 cosine coefficients, order-major (m=0..M, n=m..N). */
+        for (int m = 0; m <= mo; m++) {
+            for (int n = m; n <= nd; n++) {
+                double c = vtec_cos(l, n, m);
+                if (!std::isfinite(c)) c = 0.0;           // NaN -> neutral
+                long q = std::lround(c / 0.005);
+                if (q < -32768) q = -32768;
+                if (q > 32767) q = 32767;
+                bw.put_s((int32_t)q, 16);
+            }
+        }
+        /* IDF040 sine coefficients, order-major (m=1..M, n=m..N). */
+        for (int m = 1; m <= mo; m++) {
+            for (int n = m; n <= nd; n++) {
+                double c = vtec_sin(l, n, m);
+                if (!std::isfinite(c)) c = 0.0;           // NaN -> neutral
+                long q = std::lround(c / 0.005);
+                if (q < -32768) q = -32768;
+                if (q > 32767) q = 32767;
+                bw.put_s((int32_t)q, 16);
+            }
+        }
+    }
+    return true;
+}
+
+static void gen_ssr_vtec(FILE* f)
+{
+    BitWriter bw;
+    if (!put_ssr_vtec(bw)) return;
+    write_rtcm_frame(bw.data, f);
+}
+
 
 /* ZMB001 SSRZ High Rate Metadata Message Block (Table 9.7). Only the parts
    needed for ZDB003 are decoded; the remaining fields are skipped via the
@@ -1904,10 +2095,73 @@ static void read_zmb004_3(std::vector<uint8_t>& bits)
     read_zmb004_components(bits);
 }
 
+/* ZMB006 SSRZ Global VTEC Ionosphere Correction Metadata (Table 9.17).
+   Tag 2/3: ZDB018 + ZDB060 + ZDF129 + ZDF081/ZDF082.
+   Tag 4:   ZDB040 + ZDF082 + ZDF130 + per layer ZDB061 + ZDB023. */
+static void read_zmb006(std::vector<uint8_t>& bits, int tag)
+{
+    g_vtec_meta = vtec_meta_t{};
+    g_vtec_meta.tag = tag;
+
+    if (tag == 2 || tag == 3) {
+        std::pair<int, int> t = read_zdb018(bits);
+        g_vtec_meta.udint = t.first;                    // ZDF053 [s]
+        zdb060_t m = read_zdb060(bits);                 // ZDB060
+        g_vtec_meta.enc_type = fields(bits, 129);       // ZDF129
+        int res_raw = (tag == 2) ? fields(bits, 81)     // ZDF081
+                                 : fields(bits, 82);    // ZDF082
+        g_vtec_meta.res = (tag == 2) ? res_raw * 1e-3 : res_raw * 1e-5;
+
+        /* Table 15.4: int_mp = {N_vtec, n_layers, degree N, order M},
+           flt_mp = {0.0, layer height [km]}. */
+        if (m.int_mp.size() >= 4) {
+            g_vtec_meta.n_vtec   = m.int_mp[0];
+            g_vtec_meta.n_layers = m.int_mp[1];
+            g_vtec_meta.layer[0].n_deg = m.int_mp[2];
+            g_vtec_meta.layer[0].m_ord = m.int_mp[3];
+        }
+        if (m.flt_mp.size() >= 2) g_vtec_meta.layer[0].hgt_km = m.flt_mp[1];
+        if (g_vtec_meta.n_layers < 1) g_vtec_meta.n_layers = 1;
+        if (g_vtec_meta.n_layers > SSRZ_VTEC_MAXLAYERS)
+            g_vtec_meta.n_layers = SSRZ_VTEC_MAXLAYERS;
+    } else if (tag == 4) {
+        int ui = fields(bits, 56) + 1;                  // ZDF056 (value + 1)
+        fields(bits, 57);                               // ZDF057 offset
+        g_vtec_meta.udint = ui;
+        int res_raw = fields(bits, 82);                 // ZDF082
+        g_vtec_meta.res = res_raw * 1e-5;
+        int n = fields(bits, 130) + 1;                  // ZDF130 (value + 1)
+        if (n > SSRZ_VTEC_MAXLAYERS) n = SSRZ_VTEC_MAXLAYERS;
+        g_vtec_meta.n_layers = n;
+        for (int i = 0; i < n; i++) {
+            vtec_meta_layer_t& l = g_vtec_meta.layer[i];
+            l.hgt_km = (double)fields(bits, 131);       // ZDB061: ZDF131
+            l.n_deg  = fields(bits, 132);               // ZDF132
+            l.m_ord  = fields(bits, 133);               // ZDF133
+            std::vector<std::vector<int>> orders;
+            std::vector<int> bins;
+            read_zdb023(bits, std::max(1, l.m_ord + 1), orders, bins);
+            g_vtec_meta.n_vtec += (l.n_deg + 1) * (l.n_deg + 2) / 2 -
+                                  (l.n_deg - l.m_ord) * (l.n_deg - l.m_ord + 1) / 2;
+        }
+    } else {
+        fprintf(stderr, "ZMB006: unsupported tag %d\n", tag);
+        return;
+    }
+
+    g_vtec_meta.valid = g_vtec_meta.res > 0.0 && g_vtec_meta.n_layers > 0;
+    fprintf(stderr, "ZMB006 tag=%d enc=%d res=%.6f TECU n_vtec=%d layers=%d ui=%d s\n",
+            tag, g_vtec_meta.enc_type, g_vtec_meta.res, g_vtec_meta.n_vtec,
+            g_vtec_meta.n_layers, g_vtec_meta.udint);
+    for (int i = 0; i < g_vtec_meta.n_layers; i++) {
+        fprintf(stderr, "  layer %d: h=%.1f km N=%d M=%d\n", i,
+                g_vtec_meta.layer[i].hgt_km, g_vtec_meta.layer[i].n_deg,
+                g_vtec_meta.layer[i].m_ord);
+    }
+}
+
 /* ZMB012 SSRZ Metadata Message (Table 9.6): sequence of
-   { ZDF020 tag, ZDF003 block type, ZDF021 block length [bit], block }.
-   Only the gridded troposphere metadata (ZMB004, tag 2) is decoded; all
-   other blocks are skipped using the length from ZDF021. */
+   { ZDF020 tag, ZDF003 block type, ZDF021 block length [bit], block }. */
 static void MetaMsg(std::vector<uint8_t>& bits)
 {
     int zdf020 = fields(bits, 20);
@@ -1915,7 +2169,9 @@ static void MetaMsg(std::vector<uint8_t>& bits)
         int md_type = fields(bits, 3);         // ZDF003 metadata type number
         int n_bits  = fields(bits, 21);        // ZDF021 block length in bits
         size_t before = bits.size();
-        if (md_type == 4 && zdf020 == 2) {
+        if (md_type == 6) {
+            read_zmb006(bits, zdf020);         // global VTEC harmonics
+        } else if (md_type == 4 && zdf020 == 2) {
             read_zmb004_2(bits);
         } else if (md_type == 4 && zdf020 == 3) {
             read_zmb004_3(bits);
@@ -2742,6 +2998,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 gen_ssr_cbias(2, 1065, frtcm);   // GLO Code-Bias
                                 gen_ssr_cbias(3, 1242, frtcm);   // GAL Code-Bias
                                 gen_ssr_cbias(6, 1260, frtcm);   // BDS Code-Bias
+                                gen_ssr_vtec(frtcm);             // 4076 VTEC (ZM006)
                                 std::fflush(frtcm);
                             }
                         }
@@ -2887,11 +3144,93 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                 } else if ((zdf002 == 5)) { // ZM006 && (metadata.md_gr != nullptr)) {
                     // SSRZ Global VTEC Ionosphere Correction Message (ZM006)
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
-                    auto zdf330 = fields(msg_content_bits, 330); // SSRZ VTEC flag
-                    auto zdf331 = fields(msg_content_bits, 331); // SSRZ Global VTEC bin size indicator
-                    // ZDB062 SSRZ Global VTEC Rice-encoded integer values
-                    // dec_msg = IonoGloVtec(msg_content, metadata, corrections);
-                    // corrections.update_gvi(dec_msg);
+                    int zdf330 = fields(msg_content_bits, 330); // SSRZ VTEC flag
+                    if (zdf330 == 0) {
+                        /* Nachricht enthaelt keine gueltigen Werte. */
+                        g_vtec.valid = false;
+                        fprintf(stderr, "ZM006 t15=%d flag=0 (no valid VTEC)\n", zdf050);
+                    } else if (!g_vtec_meta.valid) {
+                        fprintf(stderr, "ZM006 t15=%d: no ZMB006 metadata, skipping\n", zdf050);
+                    } else if (g_vtec_meta.tag == 4) {
+                        fprintf(stderr, "ZM006 t15=%d: tag 4 (raw coefficients) not supported\n",
+                                zdf050);
+                    } else if (g_vtec_meta.enc_type != 1) {
+                        fprintf(stderr, "ZM006 t15=%d: encoder type %d (not Rice), skipping\n",
+                                zdf050, g_vtec_meta.enc_type);
+                    } else {
+                        int zdf331 = fields(msg_content_bits, 331); // bin size indicator
+                        int p = 10 + zdf331;
+                        g_vtec = ssrz_vtec_t{};
+                        g_vtec.valid  = true;
+                        g_vtec.t15    = zdf050;
+                        g_vtec.epoch  = ssr_tow();
+                        g_vtec.udint  = g_vtec_meta.udint;
+                        g_vtec.res    = g_vtec_meta.res;
+                        g_vtec.bin_p  = p;
+                        g_vtec.n_vtec = g_vtec_meta.n_vtec;
+                        g_vtec.n_layers = g_vtec_meta.n_layers;
+
+                        long n_dec = 0, n_nan = 0;
+                        for (int li = 0; li < g_vtec.n_layers; li++) {
+                            ssrz_vtec_layer_t& l = g_vtec.layer[li];
+                            l.hgt_km = g_vtec_meta.layer[li].hgt_km;
+                            l.n_deg  = g_vtec_meta.layer[li].n_deg;
+                            l.m_ord  = g_vtec_meta.layer[li].m_ord;
+                            if (l.m_ord > l.n_deg) l.m_ord = l.n_deg;
+                            int n_cos = (l.n_deg + 1) * (l.n_deg + 2) / 2 -
+                                        (l.n_deg - l.m_ord) * (l.n_deg - l.m_ord + 1) / 2;
+                            int n_sin = n_cos - (l.n_deg + 1);
+                            for (int i = 0; i < n_cos; i++) {
+                                int_fast64_t raw = ZDB062(msg_content_bits, p);
+                                if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                    l.cos_coeff.push_back(std::numeric_limits<double>::quiet_NaN());
+                                    n_nan++;
+                                } else {
+                                    l.cos_coeff.push_back(g_vtec.res * (double)raw);
+                                }
+                                n_dec++;
+                            }
+                            for (int i = 0; i < n_sin; i++) {
+                                int_fast64_t raw = ZDB062(msg_content_bits, p);
+                                if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                    l.sin_coeff.push_back(std::numeric_limits<double>::quiet_NaN());
+                                    n_nan++;
+                                } else {
+                                    l.sin_coeff.push_back(g_vtec.res * (double)raw);
+                                }
+                                n_dec++;
+                            }
+                        }
+
+                        /* Koeffizienten fuer die Gegenprobe (ssr_dec_test). */
+                        FILE* fv = std::fopen("/tmp/ssr_vtec.csv", "w");
+                        if (fv) {
+                            std::fprintf(fv, "epoch_s,t15,layer,kind,idx,tecu\n");
+                            for (int li = 0; li < g_vtec.n_layers; li++) {
+                                const ssrz_vtec_layer_t& l = g_vtec.layer[li];
+                                for (size_t i = 0; i < l.cos_coeff.size(); i++)
+                                    std::fprintf(fv, "%d,%d,%d,C,%zu,%.6f\n",
+                                                 g_vtec.epoch, g_vtec.t15, li, i,
+                                                 l.cos_coeff[i]);
+                                for (size_t i = 0; i < l.sin_coeff.size(); i++)
+                                    std::fprintf(fv, "%d,%d,%d,S,%zu,%.6f\n",
+                                                 g_vtec.epoch, g_vtec.t15, li, i,
+                                                 l.sin_coeff[i]);
+                            }
+                            std::fclose(fv);
+                        }
+
+                        double c00 = g_vtec.layer[0].cos_coeff.empty()
+                                         ? 0.0 : g_vtec.layer[0].cos_coeff[0];
+                        fprintf(stderr, "ZM006 t15=%d p=%d res=%.6f layers=%d coeff=%ld "
+                                        "nan=%ld C00(l0)=%.4f TECU rem=%zu\n",
+                                zdf050, p, g_vtec.res, g_vtec.n_layers, n_dec, n_nan,
+                                c00, msg_content_bits.size());
+                        if (g_vtec.n_vtec > 0 && n_dec != g_vtec.n_vtec) {
+                            fprintf(stderr, "ZM006: decoded %ld coefficients, metadata says %d\n",
+                                    n_dec, g_vtec.n_vtec);
+                        }
+                    }
                 } else if ((zdf002 == 6)) { // && (metadata.md_gr != nullptr)) {
                     // SSRZ Regional Troposphere Correction Message (ZM007)
                     zdf050 = fields(msg_content_bits, 50);

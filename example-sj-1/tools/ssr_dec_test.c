@@ -4,6 +4,8 @@
  * Liest eine RTCM3-Datei (z.B. /tmp/ssr_rtcm.bin) mit den RTKLIB-eigenen
  * Decodern (input_rtcm3 -> decode_ssr1/2/3) und gibt je Nachricht Typ, TOW,
  * UDI, IOD, Anzahl aktualisierter Satelliten und die Korrekturwerte aus.
+ * MT 4076 (VTEC-Kugelflaechenfunktionen) wird gegen /tmp/ssr_vtec.csv aus
+ * dem ZM006-Decoder verglichen (Toleranz 0.003 TECU).
  *
  * Build (WICHTIG: ohne -DENAGLO/-DENAGAL/-DENACMP/-DENAQZS sind
  * NSATGLO/NSATGAL/NSATCMP = 0 und satno() liefert fuer diese Systeme 0):
@@ -64,6 +66,84 @@ static int upd(const rtcm_t *rtcm, int sat, int idx, int sys)
     return fabs(s->t0[idx].sec - rtcm->time.sec) < 1E-6;
 }
 
+/* Erwartete ZM006-Koeffizienten aus /tmp/ssr_vtec.csv (Dump des Decoders). */
+typedef struct {
+    int  layer;
+    char kind;      /* 'C' oder 'S' */
+    int  idx;       /* 0-basiert je Layer und Art */
+    double val;
+} vtec_exp_t;
+
+static int load_vtec_csv(const char *path, vtec_exp_t *e, int max)
+{
+    FILE *fp = fopen(path, "r");
+    char line[256];
+    int n = 0;
+    if (!fp) return -1;
+    if (!fgets(line, sizeof line, fp)) { fclose(fp); return -1; }
+    while (n < max && fgets(line, sizeof line, fp)) {
+        int epoch, t15, layer, idx;
+        char kind;
+        double v;
+        if (sscanf(line, "%d,%d,%d,%c,%d,%lf", &epoch, &t15, &layer,
+                   &kind, &idx, &v) == 6) {
+            e[n].layer = layer;
+            e[n].kind  = kind;
+            e[n].idx   = idx;
+            e[n].val   = v;
+            n++;
+        }
+    }
+    fclose(fp);
+    return n;
+}
+
+/* 4076-Koeffizienten aus RTKLIB gegen den ZM006-Dump vergleichen. */
+static void compare_vtec(const rtcm_t *rtcm)
+{
+    vtec_exp_t exp[1200];
+    int ne = load_vtec_csv("/tmp/ssr_vtec.csv", exp, 1200);
+    const ssr_ion_t *ion = &rtcm->ssr_ion;
+    int ei = 0, cnt = 0, bad = 0;
+    double maxd = 0.0;
+
+    if (ne <= 0) {
+        printf("VTEC check: no /tmp/ssr_vtec.csv reference, skipped\n");
+        return;
+    }
+    for (int l = 0; l < ion->n_layers; l++) {
+        const ionlayer_sphharm_t *ly = &ion->ionlayers_sph_harm[l];
+        int ci = 0, si = 0;
+        for (int m = 0; m <= ly->m_order; m++) {
+            for (int n = m; n <= ly->n_degree; n++, ci++) {
+                if (ei >= ne || exp[ei].layer != l || exp[ei].kind != 'C' ||
+                    exp[ei].idx != ci) continue;
+                double d = fabs(exp[ei].val - ly->cos_coeff[ci]);
+                if (isnan(exp[ei].val) || isnan(ly->cos_coeff[ci])) d = 0.0;
+                if (d > maxd) maxd = d;
+                if (d > 0.003) bad++;
+                cnt++;
+                ei++;
+            }
+        }
+        for (int m = 1; m <= ly->m_order; m++) {
+            for (int n = m; n <= ly->n_degree; n++, si++) {
+                if (ei >= ne || exp[ei].layer != l || exp[ei].kind != 'S' ||
+                    exp[ei].idx != si) continue;
+                double d = fabs(exp[ei].val - ly->sin_coeff[si]);
+                if (isnan(exp[ei].val) || isnan(ly->sin_coeff[si])) d = 0.0;
+                if (d > maxd) maxd = d;
+                if (d > 0.003) bad++;
+                cnt++;
+                ei++;
+            }
+        }
+    }
+    if (ei != ne) bad++;
+    printf("VTEC check: %d/%d coefficients compared, max|diff|=%.6f TECU -> %s\n",
+           cnt, ne, maxd, (bad == 0) ? "PASS" : "FAIL");
+}
+
 int main(int argc, char **argv)
 {
     const char *file = (argc > 1) ? argv[1] : "/tmp/ssr_rtcm.bin";
@@ -71,6 +151,7 @@ int main(int argc, char **argv)
     rtcm_t *rtcm;
     char id[16];
     int ret, type, idx, week, nframe = 0, nsat, sat, k, first, sys;
+    int saw_vtec = 0;
 
     if (!fp) { fprintf(stderr, "cannot open %s\n", file); return 1; }
     rtcm = (rtcm_t *)calloc(1, sizeof(rtcm_t));
@@ -84,6 +165,21 @@ int main(int argc, char **argv)
         type = (int)getbitu(rtcm->buff, 24, 12);   /* MT aus dem Frame-Header */
         sys  = sys_of(type);
         idx  = t0_idx(type);
+        if (type == 4076) {
+            const ssr_ion_t *ion = &rtcm->ssr_ion;
+            printf("[%2d] MT 4076 vtec layers=%d ref=%d udi=%d :",
+                   ++nframe, ion->n_layers, ion->ref_epoch_s,
+                   ion->update_interval_s);
+            for (k = 0; k < ion->n_layers; k++) {
+                const ionlayer_sphharm_t *ly = &ion->ionlayers_sph_harm[k];
+                printf(" L%d h=%.0fkm N=%d M=%d C00=%.4f", k,
+                       ly->height_km, ly->n_degree, ly->m_order,
+                       ly->cos_coeff[0]);
+            }
+            printf("\n");
+            saw_vtec = 1;
+            continue;
+        }
         if (idx < 0) {
             printf("[%2d] MT %4d %-5s (nicht SSR)\n", ++nframe, type, kind(type));
             continue;
@@ -123,6 +219,7 @@ int main(int argc, char **argv)
         }
         printf("\n");
     }
+    if (saw_vtec) compare_vtec(rtcm);
     printf("--- %d Nachrichten gelesen, nmsg3-Gesamtzaehler: %d\n",
            nframe, rtcm->nmsg3[0]);
     free_rtcm(rtcm);
