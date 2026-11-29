@@ -24,20 +24,38 @@ int main(int argc, char **argv) {
         std::cerr << "cannot open " << argv[1] << "\n";
         return 1;
     }
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)),
-                             std::istreambuf_iterator<char>());
-
+    /* Streaming: blockweise lesen, damit auch FIFO bzw. wachsende Dateien
+       (z. B. von str2str aus einem NTRIP-Stream beschrieben) verarbeitet
+       werden. Der Puffer behaelt unvollstaendige Frames bis zum naechsten
+       Block. */
+    const size_t CHUNK = 4096;
+    std::vector<uint8_t> chunk_buf(CHUNK);
+    std::vector<uint8_t> buf;
     size_t i = 0, frames = 0;
-    while (i + 6 <= buf.size()) {
-        if (buf[i] != 0xD3) { i++; continue; }
-        size_t len = (((size_t)buf[i + 1] & 0x03) << 8) | buf[i + 2];
-        if (i + 3 + len + 3 > buf.size()) break;
-        std::vector<uint8_t> chunk(8 + 3 + len + 3, 0);
-        std::copy(buf.begin() + i, buf.begin() + i + 3 + len + 3, chunk.begin() + 8);
-        ssrz_listener(chunk);
-        if (frames + 1 >= (size_t)(argc > 2 ? atoi(argv[2]) : 1000000)) break;
-        frames++;
-        i += 3 + len + 3;
+    const size_t limit = (size_t)(argc > 2 ? atoi(argv[2]) : 1000000);
+
+    for (;;) {
+        f.read((char *)chunk_buf.data(), (std::streamsize)CHUNK);
+        std::streamsize n = f.gcount();
+        if (n > 0) buf.insert(buf.end(), chunk_buf.begin(), chunk_buf.begin() + n);
+
+        while (i + 6 <= buf.size()) {
+            if (buf[i] != 0xD3) { i++; continue; }
+            size_t len = (((size_t)buf[i + 1] & 0x03) << 8) | buf[i + 2];
+            if (i + 3 + len + 3 > buf.size()) break;   /* Frame noch unvollstaendig */
+            std::vector<uint8_t> chunk(8 + 3 + len + 3, 0);
+            std::copy(buf.begin() + i, buf.begin() + i + 3 + len + 3, chunk.begin() + 8);
+            ssrz_listener(chunk);
+            frames++;
+            i += 3 + len + 3;
+            if (frames >= limit) break;
+        }
+        if (frames >= limit || n <= 0) break;          /* Limit bzw. EOF */
+
+        if (i > 0) {                                   /* Puffer kompaktieren */
+            buf.erase(buf.begin(), buf.begin() + (std::ptrdiff_t)i);
+            i = 0;
+        }
     }
     std::cerr << "[file] " << frames << " frames, " << buf.size() << " bytes\n";
 
