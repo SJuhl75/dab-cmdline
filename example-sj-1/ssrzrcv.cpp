@@ -720,6 +720,21 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         { 44, { 2       }}, // ZDF044 Number of components  per SSR parameter type
         { 45, { 2, 0    }}, // ZDF045 Number of SSRZ Signal Rice Blocks
         { 46, { 2, 0    }}, // ZDF046 Default Bin Size Parameter of encoded Signal Bias
+        { 62, {10, 0    }}, // ZDF062 Low rate clock C0 default resolution
+        { 63, {10, 0    }}, // ZDF063 Low rate clock C1 default resolution
+        { 64, {10, 0    }}, // ZDF064 Low rate radial orbit default resolution
+        { 65, { 8, 0    }}, // ZDF065 Low rate along-track orbit default resolution
+        { 66, { 8, 0    }}, // ZDF066 Low rate cross-track orbit default resolution
+        { 67, {10, 0    }}, // ZDF067 Low rate radial velocity default resolution
+        { 68, {10, 0    }}, // ZDF068 Low rate along-track velocity default resolution
+        { 69, {10, 0    }}, // ZDF069 Low rate cross-track velocity default resolution
+        { 70, {11, 0    }}, // ZDF070 Code bias default resolution
+        { 71, { 5, 0    }}, // ZDF071 Phase bias cycle range
+        { 72, { 5, 0    }}, // ZDF072 Phase bias bitfield length
+        { 73, { 5, 0    }}, // ZDF073 Maximum number of continuity/overflow bits
+        { 74, { 4, 0    }}, // ZDF074 Satellite-dependent global iono default resolution
+        {134, { 1       }}, // ZDF134 Satellite-dependent global iono correction flag
+        { 46, { 2, 0    }}, // ZDF046 Default Bin Size Parameter of encoded Signal Bias
         { 47, { 99      }}, // ZDF047 SSRZ Parameter List Bit Mask (n0 set by context)
         { 48, { 3       }}, // ZDF048 SSRZ IOD of Broadcast Ephemeris
         { 50, {10, 0, 0 }}, // ZDF050 SSRZ 15 minutes time tag
@@ -767,8 +782,8 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         {232, {10       }}, // ZDF232 SSRZ 1hour - 5seconds Time Tag
         {233, {12       }}, // ZDF233 SSRZ 1hour - 1second Time Tag
         {234, {17       }}, // ZDF234 SSRZ 1day - 1second Time Tag
-        {301, { 2, 0    }}, // ZDF301 SSRZ Rice Scale Factor Indicator
-        {302, { 2, 0    }}, // ZDF302 SSRZ Rice Bin Size Indicator
+        {301, { 2, 1, 0 }}, // ZDF301 SSRZ Rice Scale Factor Indicator (stream: PC(2,1,0))
+        {302, { 2, 1, 0 }}, // ZDF302 SSRZ Rice Bin Size Indicator (stream: PC(2,1,0))
         {303, { 1       }}, // ZDF303 Sign Bit
         {304, { 1, 0    }}, // ZDF304 Rice Quotient
         {305, {99       }}, // ZDF305 Rice Remainder
@@ -796,7 +811,7 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
     int delta       = std::abs(n0);
     // if (field_type == 305) fprintf(stderr, "DBG: Field Type: %d, Initial Bits (n0): %d\n", field_type, n0);
     int bits_to_add = delta;
-    int int_val     = 0;
+    long long int_val = 0;
     size_t index    = 0;
     std::string unpacked_bits;
     std::string fail(delta, '1');
@@ -809,7 +824,7 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         }
 
         unpacked_bits += test_to_check;  // Append the current bits to unpacked_bits
-        int_val += std::stoi(test_to_check.substr(test_to_check.size() - delta), nullptr, 2);
+        int_val += std::stoll(test_to_check.substr(test_to_check.size() - delta), nullptr, 2);
 
         if (test_to_check.substr(test_to_check.size() - delta) != fail || db == -1) break; // Exit if within first n0 bits or db is -1
 
@@ -828,8 +843,8 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
     }
 
     // If the value is signed and the most significant bit is set, adjust for two's complement
-    if (is_signed && (int_val & (1 << (delta - 1)))) { // bits_to_extract
-        int_val -= (1 << delta);
+    if (is_signed && (int_val & (1LL << (delta - 1)))) { // bits_to_extract
+        int_val -= (1LL << delta);
     }
     //if (field_type == 303) int_val = (int_val == 0) ? 1 : -1; // ZDF303 Sign Bit special processing
     if (field_type == 303) int_val = (int_val == 1) ? -1 : 1; // ZDF303 Sign Bit special processing
@@ -859,9 +874,9 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
     // Check if the field_type is not in the whitelist before printing
     if (whitelist.find(field_type) == whitelist.end() || debug == true) {
         if (db != -1 ) {
-            fprintf(stderr, "DBG: ZDF%03d=%d PC(%d,%d,%d)->%s\n", field_type, int_val, n0, db, n_max, unpacked_bits.c_str());
+            fprintf(stderr, "DBG: ZDF%03d=%lld PC(%d,%d,%d)->%s\n", field_type, int_val, n0, db, n_max, unpacked_bits.c_str());
         } else {
-            fprintf(stderr, "DBG: ZDF%03d=%d bit(%d)->%s\n", field_type, int_val, std::abs(n0), unpacked_bits.c_str());
+            fprintf(stderr, "DBG: ZDF%03d=%lld bit(%d)->%s\n", field_type, int_val, std::abs(n0), unpacked_bits.c_str());
         }
     }
     return int_val; //std::make_pair(int_val, unpacked_bits);
@@ -1235,6 +1250,130 @@ static void read_zmb001(std::vector<uint8_t>& bits, int tag)
             g_hr_meta.orb_p, g_hr_meta.rad_res, g_hr_meta.n_orb_rb);
 }
 
+/* ---------------------------------------------------------------------------
+ * ZMB002 (Low Rate metadata): clock / orbit / velocity / code bias / phase bias
+ * ------------------------------------------------------------------------- */
+struct signal_rb_def_t {
+    int gnss_mask = 0;          // ZDF012
+    int bin_size = 0;           // ZDF046
+};
+struct lr_meta_t {
+    bool valid = false;
+    int  n_ghr = 0;
+    int  n_lr_clk = 0;
+    std::vector<int> clk_res_raw;               // ZDF062/063
+    std::vector<rice_block_def_t> rb_clk;
+    int  orb_p = 0;                             // ZDF044 (3 = radial/along/cross)
+    std::vector<int> orb_res_raw;               // ZDF064/065/066
+    std::vector<rice_block_def_t> rb_orb;
+    int  n_vel = 0;
+    std::vector<rice_block_def_t> rb_vel;
+    int  cb_res_raw = 0;                        // ZDF070
+    int  n_rb_cb = 0;
+    std::vector<signal_rb_def_t> rb_cb;
+    int  pb_cr = 0, pb_bl = 0, pb_ofl = 0;      // ZDF071/072/073
+    int  iono_flag = 0;                         // ZDF134
+};
+static lr_meta_t g_lr_meta;
+
+static int popcount7(int mask)                  // bits 15..9 = G,R,E,J,S,C,I
+{
+    int n = 0;
+    for (int i = 0; i < 7; i++) if ((mask >> (15 - i)) & 1) n++;
+    return n;
+}
+
+/* ZDB030 SSRZ BE IOD Definition Block (Table 7.27). Tag 1: ZDF012 GNSS mask,
+   ZDF199 (4 bit) per GNSS, ZDF200 (PC(2,0)); tag 2: seven 4-bit IOD tags. */
+static void read_zdb030(std::vector<uint8_t>& bits, int tag)
+{
+    if (tag == 2) {
+        for (int i = 0; i < 7; i++) fields(bits, -1, 4, -1);  // ZDF201..ZDF207
+    } else {
+        int mask = fields(bits, 12);                          // ZDF012
+        int n = popcount7(mask);
+        for (int i = 0; i < n; i++) fields(bits, -1, 4, -1);  // ZDF199
+        fields(bits, -1, 2, 0);                               // ZDF200 PC(2,0)
+    }
+}
+
+/* ZDB020 SSRZ Signal Bit Mask Block (Table 7.18): ZDF012 + ZDF019 per GNSS. */
+static void read_zdb020(std::vector<uint8_t>& bits, int* gnss_mask_out)
+{
+    int mask = fields(bits, 12);                              // ZDF012
+    skip_bits(bits, 32u * (size_t)popcount7(mask));           // ZDF019 per GNSS
+    if (gnss_mask_out) *gnss_mask_out = mask;
+}
+
+/* ZMB002 SSRZ Low Rate Metadata Message Block (Table 9.8). */
+static void read_zmb002(std::vector<uint8_t>& bits, int tag)
+{
+    g_lr_meta = lr_meta_t{};
+    int n_g = fields(bits, 10);                               // ZDF010
+    if (tag == 2) n_g += 1;
+    g_lr_meta.n_ghr = n_g;
+    int n_g_mask = std::max(1, NavSysLow.numGroups);           // NG(LR) from ZMB011
+    int n_timing = fields(bits, 55) + 1;                      // ZDF055 -> NTiming
+    for (int i = 0; i < n_timing; i++) {
+        read_zdb018(bits);                                    // ZDB018
+        skip_bits(bits, (size_t)n_g_mask);                    // ZDF016 group mask
+    }
+    read_zdb030(bits, tag);                                   // ZDB030
+    g_lr_meta.n_lr_clk = fields(bits, 44);                    // ZDF044 clock params
+    g_lr_meta.clk_res_raw.push_back(fields(bits, 62));        // ZDF062
+    if (g_lr_meta.n_lr_clk == 2) {
+        g_lr_meta.clk_res_raw.push_back(fields(bits, 63));    // ZDF063
+    }
+    int n_rb = fields(bits, 42);                              // ZDF042 clock blocks
+    for (int i = 0; i < n_rb; i++) {
+        g_lr_meta.rb_clk.push_back(read_zdb021(bits, std::max(1, g_lr_meta.n_lr_clk)));
+    }
+    g_lr_meta.orb_p = fields(bits, 44);                       // ZDF044 orbit params
+    if (g_lr_meta.orb_p == 3) {
+        g_lr_meta.orb_res_raw.push_back(fields(bits, 64));    // ZDF064 radial
+        g_lr_meta.orb_res_raw.push_back(fields(bits, 65));    // ZDF065 along
+        g_lr_meta.orb_res_raw.push_back(fields(bits, 66));    // ZDF066 cross
+    }
+    n_rb = fields(bits, 42);                                  // ZDF042 orbit blocks
+    for (int i = 0; i < n_rb; i++) {
+        g_lr_meta.rb_orb.push_back(read_zdb021(bits, std::max(1, g_lr_meta.orb_p)));
+    }
+    g_lr_meta.n_vel = fields(bits, 44);                       // ZDF044 velocity params
+    if (g_lr_meta.n_vel == 3) {
+        fields(bits, 67); fields(bits, 68); fields(bits, 69); // ZDF067-069
+        n_rb = fields(bits, 42);                              // ZDF042 velocity blocks
+        for (int i = 0; i < n_rb; i++) {
+            g_lr_meta.rb_vel.push_back(read_zdb021(bits, 3));
+        }
+    }
+    g_lr_meta.cb_res_raw = fields(bits, 70);                  // ZDF070
+    g_lr_meta.n_rb_cb = fields(bits, 45);                     // ZDF045
+    for (int i = 0; i < g_lr_meta.n_rb_cb; i++) {
+        signal_rb_def_t rb;
+        read_zdb020(bits, &rb.gnss_mask);                     // ZDB020
+        rb.bin_size = fields(bits, 46);                       // ZDF046
+        g_lr_meta.rb_cb.push_back(rb);
+    }
+    read_zdb020(bits, nullptr);                               // code bias ref signals
+    read_zdb020(bits, nullptr);                               // phase bias signals
+    g_lr_meta.pb_cr  = fields(bits, 71);                      // ZDF071
+    g_lr_meta.pb_bl  = fields(bits, 72);                      // ZDF072
+    g_lr_meta.pb_ofl = fields(bits, 73);                      // ZDF073
+    g_lr_meta.iono_flag = fields(bits, 134);                  // ZDF134
+    if (g_lr_meta.iono_flag == 1) {
+        read_zdb060(bits);                                    // ZDB060
+        fields(bits, 74);                                     // ZDF074
+        /* ZDB023 would follow; not used by the GEPOS stream. */
+    }
+    g_lr_meta.valid = true;
+    fprintf(stderr, "ZMB002 tag=%d n_g=%d clk=%d c0=%d orb_p=%d n_orb=%zu vel=%d cb=%d pb(%d,%d,%d) iono=%d\n",
+            tag, n_g, g_lr_meta.n_lr_clk,
+            g_lr_meta.clk_res_raw.empty() ? 0 : g_lr_meta.clk_res_raw[0],
+            g_lr_meta.orb_p, g_lr_meta.rb_orb.size(), g_lr_meta.n_vel,
+            g_lr_meta.n_rb_cb, g_lr_meta.pb_cr, g_lr_meta.pb_bl,
+            g_lr_meta.pb_ofl, g_lr_meta.iono_flag);
+}
+
 /* ZMB004-2 SSRZ Gridded Troposphere Correction Metadata (Table 9.13) */
 static void read_zmb004_2(std::vector<uint8_t>& bits)
 {
@@ -1271,11 +1410,10 @@ static void MetaMsg(std::vector<uint8_t>& bits)
         } else if (md_type == 3 && zdf020 == 2) {
             read_zmb003_2(bits);
         } else if (md_type == 2) {
-            /* ZMB002 (low rate metadata): only the tag is needed here. The
-               satellite list itself comes from ZM002 (ZDF018) using the GNSS
-               groups of ZMB011 (NavSysLow). The block is skipped by length. */
+            /* ZMB002 (low rate metadata): rice block definitions for clock,
+               orbit, velocity and code bias. */
             g_lr_tag = zdf020;
-            skip_bits(bits, (size_t)std::max(0, n_bits));
+            read_zmb002(bits, zdf020);
         } else if (md_type == 1) {
             read_zmb001(bits, zdf020);
         } else {
@@ -1789,9 +1927,75 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                         }
                     }
                     g_lr_sv_count = (long)g_lr_sv_ids.size();
-                    fprintf(stderr, "ZM002 grp=%d iod=%d ann=%d tag=%d gnss=%zu n_sat=%ld rem=%zu\n",
-                            grp, lr_iod, lr_ann, g_lr_tag, NavSysLow.count, g_lr_sv_count,
-                            msg_content_bits.size());
+                    /* ZDB003: low rate clock (C0/C1) and orbit corrections.
+                       One block per ZDB021 rice block definition and parameter. */
+                    if (g_lr_meta.valid && !g_lr_sv_ids.empty()) {
+                        long n_c = 0, n_o = 0, n_nan = 0;
+                        double cmn = 0, cmx = 0, omn = 0, omx = 0;
+                        std::vector<double> cvals;
+                        for (int ci = 0; ci < g_lr_meta.n_lr_clk &&
+                                         ci < (int)g_lr_meta.clk_res_raw.size(); ci++) {
+                            double res0 = g_lr_meta.clk_res_raw[ci] * 1e-4;
+                            for (const rice_block_def_t& rb : g_lr_meta.rb_clk) {
+                                int p0 = (ci < (int)rb.bins.size()) ? rb.bins[ci] : 0;
+                                std::vector<size_t> idx;
+                                for (size_t k = 0; k < g_lr_sv_ids.size(); k++) {
+                                    int gnss = g_lr_sv_ids[k] / 1000;
+                                    if (((rb.gnss_mask >> (16 - gnss)) & 1)) idx.push_back(k);
+                                }
+                                if (idx.empty()) continue;
+                                int a = fields(msg_content_bits, 301);
+                                int b = fields(msg_content_bits, 302);
+                                int p = b + p0;
+                                double dx = res0 * std::pow(2.0, a);
+                                for (size_t k : idx) {
+                                    int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                    if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                        n_nan++;
+                                    } else {
+                                        double v = dx * (double)raw;
+                                        if (n_c == 0) { cmn = cmx = v; }
+                                        cmn = std::min(cmn, v);
+                                        cmx = std::max(cmx, v);
+                                        cvals.push_back(v);
+                                    }
+                                    n_c++;
+                                }
+                            }
+                        }
+                        for (int oi = 0; oi < g_lr_meta.orb_p &&
+                                         oi < (int)g_lr_meta.orb_res_raw.size(); oi++) {
+                            double res0 = g_lr_meta.orb_res_raw[oi] * 1e-4;
+                            for (const rice_block_def_t& rb : g_lr_meta.rb_orb) {
+                                int p0 = (oi < (int)rb.bins.size()) ? rb.bins[oi] : 0;
+                                std::vector<size_t> idx;
+                                for (size_t k = 0; k < g_lr_sv_ids.size(); k++) {
+                                    int gnss = g_lr_sv_ids[k] / 1000;
+                                    if (((rb.gnss_mask >> (16 - gnss)) & 1)) idx.push_back(k);
+                                }
+                                if (idx.empty()) continue;
+                                int a = fields(msg_content_bits, 301);
+                                int b = fields(msg_content_bits, 302);
+                                int p = b + p0;
+                                double dx = res0 * std::pow(2.0, a);
+                                for (size_t k : idx) {
+                                    int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                    if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                        n_nan++;
+                                    } else {
+                                        double v = dx * (double)raw;
+                                        if (n_o == 0) { omn = omx = v; }
+                                        omn = std::min(omn, v);
+                                        omx = std::max(omx, v);
+                                    }
+                                    n_o++;
+                                }
+                            }
+                        }
+                        std::sort(cvals.begin(), cvals.end());
+                        fprintf(stderr, "ZM002 clock=%ld [%.4f..%.4f] orbit=%ld [%.4f..%.4f] nan=%ld rem=%zu\n",
+                                n_c, cmn, cmx, n_o, omn, omx, n_nan, msg_content_bits.size());
+                    }
 
                     // dec_msg = CorrLr(msg_content, metadata);
                     // corrections.update_lr(dec_msg);
