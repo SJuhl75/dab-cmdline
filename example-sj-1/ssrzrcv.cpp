@@ -184,6 +184,7 @@ corrections_t Corrections;
 // Initialize the global process variable
 NavSysInfo_t NavSysLow  = { {}, 0, 0 };
 NavSysInfo_t NavSysHigh = { {}, 0, 0 };
+static std::vector<NavSysInfo_t> g_lr_groups;   // ZMB011 LR groups (one per ZDB017)
 
 // Add r1, r2, and r3 coordinates to a global unique list
 static std::set<std::array<double, 3>> unique_coordinates;
@@ -1041,9 +1042,11 @@ void ZMB(int block_type, std::vector<uint8_t>& bits, int parameter1 = -1) {
             std::cout << "ZMB011: Decoded Satellite Group Definition block with zdf020=" << zdf020 << std::endl;
             auto zdf010 = fields(bits, 10); // ZDF010 Number of SSRZ Low Rate Satellite Groups
             int N_G_LR = zdf010 + (zdf020 != 1 ? 1 : 0);
+            g_lr_groups.clear();
             for (int i = 0; i < N_G_LR; ++i) {
                 auto navSysInfo = ZDB017(bits);
                 updateNavSysInfo(true, navSysInfo, N_G_LR);
+                g_lr_groups.push_back(navSysInfo);
             }
             auto zdf011 = fields(bits, 11); // ZDF011 Number of SSRZ High Rate Satellite Groups
             int N_G_HR = zdf011 + (zdf020 != 1 ? 1 : 0);
@@ -1273,6 +1276,7 @@ struct lr_meta_t {
     std::vector<signal_rb_def_t> rb_cb;
     int  pb_cr = 0, pb_bl = 0, pb_ofl = 0;      // ZDF071/072/073
     int  iono_flag = 0;                         // ZDF134
+    std::vector<int> iod_len;                   // ZDB030 / ZDF199 (per GNSS 0..6)
 };
 static lr_meta_t g_lr_meta;
 
@@ -1292,7 +1296,12 @@ static void read_zdb030(std::vector<uint8_t>& bits, int tag)
     } else {
         int mask = fields(bits, 12);                          // ZDF012
         int n = popcount7(mask);
-        for (int i = 0; i < n; i++) fields(bits, -1, 4, -1);  // ZDF199
+        g_lr_meta.iod_len.assign(7, 0);
+        for (int i = 0; i < 7; i++) {
+            if ((mask >> (15 - i)) & 1) {
+                g_lr_meta.iod_len[i] = fields(bits, -1, 4, -1); // ZDF199
+            }
+        }
         fields(bits, -1, 2, 0);                               // ZDF200 PC(2,0)
     }
 }
@@ -1916,15 +1925,30 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     for (int i = 0; i < n_g; i++) {
                         grp = (grp << 1) | fields(msg_content_bits, 16, 1, -1); // ZDF016
                     }
+                    int grp_idx = 0;
+                    for (int i = 0; i < n_g; i++) {
+                        if ((grp >> (n_g - 1 - i)) & 1) { grp_idx = i; break; }
+                    }
+                    const NavSysInfo_t& ginfo =
+                        (!g_lr_groups.empty() && grp_idx < (int)g_lr_groups.size())
+                            ? g_lr_groups[grp_idx] : NavSysLow;
                     /* ZDF018: per GNSS a satellite bit mask of maxSatID bits
-                       (bit 0 = PRN 1). The order of GNSS follows ZMB011. */
+                       (bit 0 = PRN 1), only for the GNSS of the selected group. */
                     g_lr_sv_ids.clear();
-                    for (size_t gi = 0; gi < NavSysLow.count; gi++) {
-                        int max_id = NavSysLow.elements[gi].maxSatID;
+                    for (size_t gi = 0; gi < ginfo.count; gi++) {
+                        int max_id = ginfo.elements[gi].maxSatID;
                         for (int k = 0; k < max_id; k++) {
                             int b = fields(msg_content_bits, 17, 1, -1);
-                            if (b) g_lr_sv_ids.push_back(NavSysLow.elements[gi].NavSysId * 1000 + (k + 1));
+                            if (b) g_lr_sv_ids.push_back(ginfo.elements[gi].NavSysId * 1000 + (k + 1));
                         }
+                    }
+                    /* ZDF309: SSRZ BE IOD sequence, one field per transmitted
+                       satellite with length ZDF199 of its GNSS (from ZDB030). */
+                    for (size_t k = 0; k < g_lr_sv_ids.size(); k++) {
+                        int gi = g_lr_sv_ids[k] / 1000 - 1;             // 0..6
+                        int len = (gi >= 0 && gi < (int)g_lr_meta.iod_len.size())
+                                      ? g_lr_meta.iod_len[gi] : 0;
+                        skip_bits(msg_content_bits, (size_t)std::max(0, len));
                     }
                     g_lr_sv_count = (long)g_lr_sv_ids.size();
                     /* ZDB003: low rate clock (C0/C1) and orbit corrections.
