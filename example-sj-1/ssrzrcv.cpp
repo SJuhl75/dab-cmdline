@@ -1371,7 +1371,58 @@ typedef struct {
 
 static ssrz_ssr_t g_ssr;
 
-/* MT 1057 (GPS) / 1063 (GLO) / 1240 (GAL) / 1252 (BDS): SSR Orbit */
+/* RTCM-Signalreihenfolge (RTKLIB ssr_sig_gps) - Basis fuer das SSRZ->RTCM-Mapping */
+static const char* const rtcm_sig_gps[20] = {
+    "1C","1P","1W","1S","1L","2C","2D","2S","2L","2X",
+    "2P","2W","2Y","2M","5I","5Q","5X","1S","1L","1X"
+};
+
+static int rtcm_sig_index(int sys, const char* rinex)
+{
+    if (sys != 1) return -1;                 /* vorerst nur GPS */
+    for (int i = 0; i < 20; i++) {
+        if (rtcm_sig_gps[i] && rinex && std::strcmp(rtcm_sig_gps[i], rinex) == 0) return i;
+    }
+    return -1;
+}
+
+/* MT 1059 (GPS) / 1065 (GLO) / 1242 (GAL) / 1254 (BDS): SSR Code Bias */
+static void gen_ssr_cbias(int sys, int mt, FILE* f)
+{
+    std::vector<int> idx;
+    for (int k = 0; k < g_ssr.n_sat; k++) {
+        if (g_ssr.sat[k].sys == sys) idx.push_back(k);
+    }
+    if (idx.empty()) return;
+    int np = (sys == 2) ? 5 : 6;
+    BitWriter bw;
+    bw.put((uint32_t)mt, 12);
+    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put(11, 4);                                        // UDI
+    bw.put(0, 1);                                         // multiple message
+    bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
+    bw.put(0, 16);                                        // provider
+    bw.put(0, 4);                                         // solution
+    bw.put((uint32_t)idx.size(), 6);                      // number of satellites
+    for (int k : idx) {
+        const ssrz_sat_t& s = g_ssr.sat[k];
+        struct Bias { int mode; int32_t val; };
+        std::vector<Bias> biases;
+        for (int b = 0; b < 32; b++) {
+            if (!s.has_cb[b]) continue;
+            int mi = rtcm_sig_index(sys, r3_signal_name(s.sys, b));
+            if (mi < 0) continue;
+            biases.push_back({mi, (int32_t)std::lround(s.cb[b] / 0.01)});
+        }
+        bw.put((uint32_t)(s.prn & ((1 << np) - 1)), np);
+        bw.put((uint32_t)biases.size(), 5);                // nbias
+        for (const Bias& bb : biases) {
+            bw.put((uint32_t)bb.mode, 5);
+            bw.put_s(bb.val, 14);                          // 0.01 m
+        }
+    }
+    write_rtcm_frame(bw.data, f);
+}
 static void gen_ssr_orbit(int sys, int mt, FILE* f)
 {
     std::vector<int> idx;
@@ -2498,6 +2549,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 gen_ssr_orbit(3, 1240, frtcm);   // Galileo Orbit
                                 gen_ssr_clock(6, 1253, frtcm);   // BDS
                                 gen_ssr_orbit(6, 1252, frtcm);   // BDS Orbit
+                                gen_ssr_cbias(1, 1059, frtcm);   // GPS Code-Bias
                                 std::fflush(frtcm);
                             }
                         }
