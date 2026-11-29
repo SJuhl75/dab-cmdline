@@ -1299,8 +1299,52 @@ static rice_block_def_t read_zdb021(std::vector<uint8_t>& bits, int n_par)
 }
 
 /* ---------------------------------------------------------------------------
- * Zwischenmodell fuer den RTCM3-SSR-Encoder (siehe RTCM3_SSR_KICKOFF.md)
+ * RTCM3-Writer (Schritt 3) + SSR-Clock-Encoder (Schritt 4, MT 1058/1064/1241)
  * ------------------------------------------------------------------------- */
+struct BitWriter {
+    std::vector<uint8_t> data;
+    size_t nbits = 0;
+    void put(uint32_t v, int n) {
+        for (int i = n - 1; i >= 0; i--) {
+            if (nbits % 8 == 0) data.push_back(0);
+            if ((v >> i) & 1) data.back() |= (uint8_t)(1u << (7 - (nbits % 8)));
+            nbits++;
+        }
+    }
+    void put_s(int32_t v, int n) {
+        put((uint32_t)v & ((n < 32) ? ((1u << n) - 1u) : 0xFFFFFFFFu), n);
+    }
+};
+
+static uint32_t crc24q(const uint8_t* buf, size_t len)
+{
+    uint32_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)buf[i] << 16;
+        for (int b = 0; b < 8; b++) {
+            crc <<= 1;
+            if (crc & 0x1000000u) crc ^= 0x1864CFBu;
+        }
+    }
+    return crc & 0xFFFFFFu;
+}
+
+static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
+{
+    size_t len = payload.size();
+    std::vector<uint8_t> all;
+    all.reserve(len + 6);
+    all.push_back(0xD3);
+    all.push_back((uint8_t)((len >> 8) & 0x03));
+    all.push_back((uint8_t)(len & 0xFF));
+    all.insert(all.end(), payload.begin(), payload.end());
+    uint32_t crc = crc24q(all.data(), all.size());
+    all.push_back((uint8_t)(crc >> 16));
+    all.push_back((uint8_t)(crc >> 8));
+    all.push_back((uint8_t)crc);
+    std::fwrite(all.data(), 1, all.size(), f);
+}
+
 #define SSRZ_MAXSAT 128
 #define SSRZ_MAXSIG 32
 
@@ -1326,6 +1370,34 @@ typedef struct {
 } ssrz_ssr_t;
 
 static ssrz_ssr_t g_ssr;
+
+/* MT 1058 (GPS) / 1064 (GLO) / 1241 (GAL) / 1253 (BDS): SSR Clock */
+static void gen_ssr_clock(int sys, int mt, FILE* f)
+{
+    std::vector<int> idx;
+    for (int k = 0; k < g_ssr.n_sat; k++) {
+        if (g_ssr.sat[k].sys == sys) idx.push_back(k);
+    }
+    if (idx.empty()) return;
+    int np = (sys == 1) ? 6 : (sys == 2 ? 5 : 6);
+    BitWriter bw;
+    bw.put((uint32_t)mt, 12);
+    bw.put((uint32_t)((g_ssr.t15 * 900) % 604800), 20);   // TOW
+    bw.put(11, 4);                                        // UDI = 900 s
+    bw.put(0, 1);                                         // multiple message
+    bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
+    bw.put(0, 16);                                        // provider
+    bw.put(0, 4);                                         // solution
+    bw.put((uint32_t)idx.size(), 6);                      // number of satellites
+    for (int k : idx) {
+        const ssrz_sat_t& s = g_ssr.sat[k];
+        bw.put((uint32_t)(s.prn & ((1 << np) - 1)), np);
+        bw.put_s((int32_t)std::lround(s.clk / 1e-4), 22);         // C0 [1e-4 m]
+        bw.put_s((int32_t)std::lround(s.clk_drift / 1e-6), 21);   // C1 [1e-6 m/s]
+        bw.put_s(0, 27);                                          // C2
+    }
+    write_rtcm_frame(bw.data, f);
+}
 
 /* ZMB001 SSRZ High Rate Metadata Message Block (Table 9.7). Only the parts
    needed for ZDB003 are decoded; the remaining fields are skipped via the
@@ -2370,6 +2442,18 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                                  cbs.c_str(), pbs.c_str());
                                 }
                                 std::fflush(fssr);
+                            }
+                        }
+                        /* RTCM3-SSR Clock ausgeben (Schritt 4). */
+                        {
+                            static FILE* frtcm = nullptr;
+                            if (!frtcm) frtcm = std::fopen("/tmp/ssr_rtcm.bin", "wb");
+                            if (frtcm) {
+                                gen_ssr_clock(1, 1058, frtcm);   // GPS
+                                gen_ssr_clock(2, 1064, frtcm);   // GLONASS
+                                gen_ssr_clock(3, 1241, frtcm);   // Galileo
+                                gen_ssr_clock(6, 1253, frtcm);   // BDS
+                                std::fflush(frtcm);
                             }
                         }
                     }
