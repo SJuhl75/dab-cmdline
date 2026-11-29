@@ -1476,7 +1476,19 @@ static int rtcm_sig_index(int sys, const char* rinex)
     return -1;
 }
 
-/* MT 1059 (GPS) / 1065 (GLO) / 1242 (GAL) / 1254 (BDS): SSR Code Bias */
+/* SSR-Epoche schreiben: GLONASS nutzt einen 17-bit TOD in GLONASS-Zeit
+   (UTC(SU)+3 h), alle anderen GNSS einen 20-bit TOW in GPS-Zeit. */
+static void put_ssr_epoch(BitWriter& bw, int sys)
+{
+    int tow = ssr_tow();
+    if (sys == 2) {
+        int tod = ((tow + 10800 - 18) % 86400 + 86400) % 86400;   /* GPST -> GLO */
+        bw.put((uint32_t)tod, 17);
+    } else {
+        bw.put((uint32_t)tow, 20);
+    }
+}
+/* MT 1059 (GPS) / 1065 (GLO) / 1242 (GAL) / 1260 (BDS): SSR Code Bias */
 static void gen_ssr_cbias(int sys, int mt, FILE* f)
 {
     std::vector<int> idx;
@@ -1487,7 +1499,7 @@ static void gen_ssr_cbias(int sys, int mt, FILE* f)
     int np = (sys == 2) ? 5 : 6;
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)ssr_tow(), 20);   // TOW
+    put_ssr_epoch(bw, sys);   // TOW
     bw.put(11, 4);                                        // UDI
     bw.put(0, 1);                                         // multiple message
     bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
@@ -1530,7 +1542,7 @@ static void gen_ssr_orbit(int sys, int mt, FILE* f)
     }
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)ssr_tow(), 20);   // TOW
+    put_ssr_epoch(bw, sys);   // TOW
     bw.put(11, 4);                                        // UDI = 900 s
     bw.put(0, 1);                                         // multiple message
     bw.put(0, 1);                                         // satellite ref datum
@@ -1553,7 +1565,7 @@ static void gen_ssr_orbit(int sys, int mt, FILE* f)
     write_rtcm_frame(bw.data, f);
 }
 
-/* MT 1058 (GPS) / 1064 (GLO) / 1241 (GAL) / 1253 (BDS): SSR Clock */
+/* MT 1058 (GPS) / 1064 (GLO) / 1241 (GAL) / 1259 (BDS): SSR Clock */
 static void gen_ssr_clock(int sys, int mt, FILE* f)
 {
     std::vector<int> idx;
@@ -1564,7 +1576,7 @@ static void gen_ssr_clock(int sys, int mt, FILE* f)
     int np = (sys == 1) ? 6 : (sys == 2 ? 5 : 6);
     BitWriter bw;
     bw.put((uint32_t)mt, 12);
-    bw.put((uint32_t)ssr_tow(), 20);   // TOW
+    put_ssr_epoch(bw, sys);   // TOW
     bw.put(11, 4);                                        // UDI = 900 s
     bw.put(0, 1);                                         // multiple message
     bw.put((uint32_t)(g_ssr.iod & 0xF), 4);               // IOD SSR
@@ -2641,12 +2653,12 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 gen_ssr_orbit(2, 1063, frtcm);   // GLONASS Orbit
                                 gen_ssr_clock(3, 1241, frtcm);   // Galileo
                                 gen_ssr_orbit(3, 1240, frtcm);   // Galileo Orbit
-                                gen_ssr_clock(6, 1253, frtcm);   // BDS
-                                gen_ssr_orbit(6, 1252, frtcm);   // BDS Orbit
+                                gen_ssr_clock(6, 1259, frtcm);   // BDS
+                                gen_ssr_orbit(6, 1258, frtcm);   // BDS Orbit
                                 gen_ssr_cbias(1, 1059, frtcm);   // GPS Code-Bias
                                 gen_ssr_cbias(2, 1065, frtcm);   // GLO Code-Bias
                                 gen_ssr_cbias(3, 1242, frtcm);   // GAL Code-Bias
-                                gen_ssr_cbias(6, 1254, frtcm);   // BDS Code-Bias
+                                gen_ssr_cbias(6, 1260, frtcm);   // BDS Code-Bias
                                 std::fflush(frtcm);
                             }
                         }
