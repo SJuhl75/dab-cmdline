@@ -784,7 +784,7 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         {232, {10       }}, // ZDF232 SSRZ 1hour - 5seconds Time Tag
         {233, {12       }}, // ZDF233 SSRZ 1hour - 1second Time Tag
         {234, {17       }}, // ZDF234 SSRZ 1day - 1second Time Tag
-        {301, { 2, 1, 0 }}, // ZDF301 SSRZ Rice Scale Factor Indicator (stream: PC(2,1,0))
+        {301, { 2, 0    }}, // ZDF301 SSRZ Rice Scale Factor Indicator (PC(2,0), Python-konform)
         {302, { 2, 1, 0 }}, // ZDF302 SSRZ Rice Bin Size Indicator (stream: PC(2,1,0))
         {303, { 1       }}, // ZDF303 Sign Bit
         {304, { 1, 0    }}, // ZDF304 Rice Quotient
@@ -1655,6 +1655,8 @@ static void read_zmb002(std::vector<uint8_t>& bits, int tag)
         }
     }
     g_lr_meta.cb_res_raw = fields(bits, 70);                  // ZDF070
+    fprintf(stderr, "  ZMB002 cb_res_raw=%d -> %.4f m\n", g_lr_meta.cb_res_raw,
+            g_lr_meta.cb_res_raw * 1e-4);
     g_lr_meta.n_rb_cb = fields(bits, 45);                     // ZDF045
     for (int i = 0; i < g_lr_meta.n_rb_cb; i++) {
         signal_rb_def_t rb;
@@ -2417,6 +2419,8 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                         int_fast64_t raw = ZDB001(msg_content_bits, p);
                                         if (raw != std::numeric_limits<int_fast64_t>::min()) {
                                             double v = dx * (double)raw;
+                                            if (n_cb < 4) fprintf(stderr, "  cb[%ld] bit=%d p=%d raw=%lld dx=%.6f v=%.4f\n",
+                                                                  n_cb, bit, p, (long long)raw, dx, v);
                                             if (k < (size_t)g_ssr.n_sat) {
                                                 g_ssr.sat[k].cb[bit] = v;
                                                 g_ssr.sat[k].has_cb[bit] = true;
