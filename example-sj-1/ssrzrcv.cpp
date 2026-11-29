@@ -1635,8 +1635,17 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     // SSRZ High Rate Correction Message (ZM001)
                     // ZMH001-1
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
-                    //auto zdf016 = fields(msg_content_bits, 16);  // Satellite Group List Bit Mask
-                    // ZMD001-1 > ZDB003 + ZDB003
+                    /* ZMH001-1: ZDF016 with NG(HR) bits. The satellite list of
+                       the high rate corrections is the one of the still valid
+                       low rate message (ZM002); the ZMD001-1 data blocks
+                       (ZDB003) require the ZMB001 Rice block definitions. */
+                    int n_ghr = std::max(1, NavSysHigh.numGroups);
+                    int grp_hr = 0;
+                    for (int i = 0; i < n_ghr; i++) {
+                        grp_hr = (grp_hr << 1) | fields(msg_content_bits, 16, 1, -1);
+                    }
+                    fprintf(stderr, "ZM001 grp=%d ng_hr=%d n_sat=%ld rem=%zu\n",
+                            grp_hr, n_ghr, (long)g_lr_sv_ids.size(), msg_content_bits.size());
                                         // dec_msg = CorrHr(msg_content, metadata, corrections);
                     /* if (dec_msg && dec_msg->no_lr == 0) {
                         // corrections.update_hr(dec_msg);
