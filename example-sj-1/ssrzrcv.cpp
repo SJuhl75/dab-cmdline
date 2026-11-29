@@ -1376,12 +1376,30 @@ static const char* const rtcm_sig_gps[20] = {
     "1C","1P","1W","1S","1L","2C","2D","2S","2L","2X",
     "2P","2W","2Y","2M","5I","5Q","5X","1S","1L","1X"
 };
+static const char* const rtcm_sig_glo[13] = {
+    "1C","1P","2C","2P","4A","4B","4X","6A","6B","6X","3I","3Q","3X"
+};
+static const char* const rtcm_sig_gal[19] = {
+    "1A","1B","1C","1X","1Z","5I","5Q","5X","7I","7Q","7X","8I","8Q","8X","6A","6B","6C","6X","6Z"
+};
+static const char* const rtcm_sig_bds[19] = {
+    "2I","2Q","2X","6I","6Q","6X","7I","7Q","7X","1D","1P","1X","5D","5P","5X","1A","","","6A"
+};
 
 static int rtcm_sig_index(int sys, const char* rinex)
 {
-    if (sys != 1) return -1;                 /* vorerst nur GPS */
-    for (int i = 0; i < 20; i++) {
-        if (rtcm_sig_gps[i] && rinex && std::strcmp(rtcm_sig_gps[i], rinex) == 0) return i;
+    if (!rinex || !*rinex) return -1;
+    const char* const* tab = nullptr;
+    int n = 0;
+    switch (sys) {
+        case 1: tab = rtcm_sig_gps; n = 20; break;
+        case 2: tab = rtcm_sig_glo; n = 13; break;
+        case 3: tab = rtcm_sig_gal; n = 19; break;
+        case 6: tab = rtcm_sig_bds; n = 19; break;
+        default: return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (tab[i] && tab[i][0] && std::strcmp(tab[i], rinex) == 0) return i;
     }
     return -1;
 }
@@ -2554,6 +2572,9 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 gen_ssr_clock(6, 1253, frtcm);   // BDS
                                 gen_ssr_orbit(6, 1252, frtcm);   // BDS Orbit
                                 gen_ssr_cbias(1, 1059, frtcm);   // GPS Code-Bias
+                                gen_ssr_cbias(2, 1065, frtcm);   // GLO Code-Bias
+                                gen_ssr_cbias(3, 1242, frtcm);   // GAL Code-Bias
+                                gen_ssr_cbias(6, 1254, frtcm);   // BDS Code-Bias
                                 std::fflush(frtcm);
                             }
                         }
