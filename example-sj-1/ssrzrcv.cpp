@@ -692,7 +692,7 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
     static const std::map<int, std::vector<int>> field_type_params = {
         {  2, { 2, 1, 5 }}, // ZDF002 SSRZ Message Type Number Indicator
         {  3, { 8, 0    }}, // ZDF003 Metadata Type Number
-        {  5, { 2, 2, 0 }}, // ZDF005 SSRZ Metadata IOD
+        {  5, { 2       }}, // ZDF005 SSRZ Metadata IOD (Stream: u2, Spec: PC(2,2,0) - see SPEC_DEVIATIONS.md)
         {  6, { 1       }}, // ZDF006 SSRZ Metadata Announcement Bit
         {  7, { 2, 0    }}, // ZDF007 Satellite Antenna PCV Mode
         { 10, { 5       }}, // ZDF010 Number of SSRZ Low Rate Satellite Groups
@@ -725,12 +725,22 @@ int fields(std::vector<uint8_t>& bits, int field_type = -1, int n0 = -1, int db 
         { 50, {10, 0, 0 }}, // ZDF050 SSRZ 15 minutes time tag
         { 51, {12       }}, // ZDF051 GPS week number
         { 52, {20       }}, // ZDF052 GPS epoch time
+        { 53, { 6       }}, // ZDF053 Length of SSR Update Interval [s]
+        { 54, { 6       }}, // ZDF054 SSR Offset Interval [s]
+        { 56, { 6, 0    }}, // ZDF056 Length of SSR update interval (T_update = value+1)
+        { 57, { 6, 0    }}, // ZDF057 SSR update interval offset
+        { 58, { 3, 0    }}, // ZDF058 Number of update/offset blocks (N_tb = value+1)
         { 91, { 4, 0    }}, // ZDF091 Number of Grids
         { 92, { 2, 0    }}, // ZDF092 Order indicator of the grid point
         { 93, { 8       }}, // ZDF093 Intenger part of the coordinate resolution
         { 94, { 4, 0    }}, // ZDF094 Number of Chains
         { 95, { 5, 0    }}, // ZDF095 Number of Grid Points per Chain
         { 96, { 4, 0    }}, // ZDF096 Grid Bin Size Parameter
+        { 76, { 8, 0    }}, // ZDF076 Tropo Scale Factor Resolution (x1e-5)
+        {110, { 8       }}, // ZDF110 Model ID
+        {111, { 8       }}, // ZDF111 Model Version
+        {112, { 8       }}, // ZDF112 Number of Integer Model Parameters
+        {113, { 8       }}, // ZDF113 Number of Float Model Parameters
         { 97, { 1       }}, // ZDF097 Use Baseline Flag
         { 98, { 1       }}, // ZDF098 Point Position Flag
         { 99, { 1       }}, // ZDF099 Add Baseline Left Flag
@@ -1027,6 +1037,129 @@ void ZMB(int block_type, std::vector<uint8_t>& bits, int parameter1 = -1) {
 }
 
 /* ZM011 */
+// ---------------------------------------------------------------------------
+// ZMB012 / ZMB004: SSRZ Gridded Troposphere Correction metadata
+// ---------------------------------------------------------------------------
+struct tropo_meta_t {
+    bool valid = false;
+    std::vector<char>   comps;   // 'd' dry, 'w' wet, 't' total
+    std::vector<double> res;     // ZDF076 * 1e-5 [m]
+    std::vector<int>    p0;      // ZDF043 default bin size parameter
+};
+static tropo_meta_t g_tropo_meta;
+static std::map<int, std::vector<int>> g_grid_chains;  // grid ID -> n_pts per chain
+
+static void skip_bits(std::vector<uint8_t>& bits, size_t n)
+{
+    size_t k = std::min(bits.size(), n);
+    bits.erase(bits.begin(), bits.begin() + k);
+}
+
+/* ZDB018 SSRZ Timing Block (Table 7.16): ZDF053 + ZDF054 */
+static void read_zdb018(std::vector<uint8_t>& bits)
+{
+    fields(bits, 53);                          // length of SSR update interval [s]
+    fields(bits, 54);                          // offset of SSR update interval [s]
+}
+
+/* ZDB060 SSRZ Model Parameters Block (Table 15.1):
+   ZDF110 (uint8), ZDF111 (uint8), ZDF112 (uint8), ZDF114 (int32) x n_int,
+   ZDF113 (uint8), ZDF115 (float32) x n_flt. The parameter values themselves
+   are not needed to locate the following fields. */
+static void read_zdb060(std::vector<uint8_t>& bits)
+{
+    fields(bits, 110);                         // model ID
+    fields(bits, 111);                         // model version
+    int n_int = fields(bits, 112);             // number of integer parameters
+    skip_bits(bits, 32u * (size_t)std::max(0, n_int));
+    int n_flt = fields(bits, 113);             // number of float parameters
+    skip_bits(bits, 32u * (size_t)std::max(0, n_flt));
+}
+
+/* Shared tail of ZMB004-2/-3: ZDF107 mask followed by ZDF076/ZDF043 per
+   transmitted component (dry=bit0, wet=bit1, total=bit2). */
+static void read_zmb004_components(std::vector<uint8_t>& bits)
+{
+    int mask = fields(bits, 107);              // ZDF107 component bit mask (16 bit)
+    g_tropo_meta = tropo_meta_t{};
+    static const char names[3] = {'d', 'w', 't'};
+    for (int c = 0; c < 3; c++) {
+        if (!((mask >> (15 - c)) & 1)) continue;   // ZDF107 is MSB-first: bit 0 = first bit sent
+        int res_raw = fields(bits, 76);        // ZDF076 scale factor resolution
+        int p0_val  = fields(bits, 43);        // ZDF043 default bin size parameter p
+        g_tropo_meta.comps.push_back(names[c]);
+        g_tropo_meta.res.push_back(res_raw * 1e-5);
+        g_tropo_meta.p0.push_back(p0_val);
+    }
+    g_tropo_meta.valid = true;
+    fprintf(stderr, "ZMB004 mask=0x%04x components=%zu", mask, g_tropo_meta.comps.size());
+    for (size_t i = 0; i < g_tropo_meta.comps.size(); i++)
+        fprintf(stderr, " %c(res=%.5f m,p0=%d)", g_tropo_meta.comps[i],
+                g_tropo_meta.res[i], g_tropo_meta.p0[i]);
+    fprintf(stderr, "\n");
+}
+
+/* ZDB044 SSRZ Grid-related Timing Parameters (Table 7.34):
+   ZDF025 (max grid ID), ZDF058 (number of blocks), then per block ZDB043 =
+   ZDB040 (ZDF056/ZDF057) + ZDF026 grid ID bit mask (max_gr_id bits). */
+static void read_zdb044(std::vector<uint8_t>& bits)
+{
+    int max_gr_id = fields(bits, 25);          // ZDF025 (fields() applies +1)
+    int n_tb = fields(bits, 58) + 1;           // ZDF058 -> N_tb = value + 1
+    for (int i = 0; i < n_tb; i++) {
+        fields(bits, 56);                      // ZDF056 update interval length
+        fields(bits, 57);                      // ZDF057 update interval offset
+        skip_bits(bits, (size_t)std::max(0, max_gr_id)); // ZDF026 grid ID bit mask
+    }
+}
+
+/* ZMB004-2 SSRZ Gridded Troposphere Correction Metadata (Table 9.13) */
+static void read_zmb004_2(std::vector<uint8_t>& bits)
+{
+    read_zdb018(bits);                         // ZDB018 GRT Timing Block
+    read_zdb060(bits);                         // ZDB060 GRT Model Parameters
+    read_zmb004_components(bits);
+}
+
+/* ZMB004-3 SSRZ Gridded Troposphere Correction Metadata (Table 9.14) */
+static void read_zmb004_3(std::vector<uint8_t>& bits)
+{
+    read_zdb044(bits);                         // ZDB044 grid-related timing
+    read_zdb060(bits);                         // ZDB060 GRT Model Parameters
+    read_zmb004_components(bits);
+}
+
+/* ZMB012 SSRZ Metadata Message (Table 9.6): sequence of
+   { ZDF020 tag, ZDF003 block type, ZDF021 block length [bit], block }.
+   Only the gridded troposphere metadata (ZMB004, tag 2) is decoded; all
+   other blocks are skipped using the length from ZDF021. */
+static void MetaMsg(std::vector<uint8_t>& bits)
+{
+    int zdf020 = fields(bits, 20);
+    while (zdf020 != 0 && !bits.empty()) {
+        int md_type = fields(bits, 3);         // ZDF003 metadata type number
+        int n_bits  = fields(bits, 21);        // ZDF021 block length in bits
+        size_t before = bits.size();
+        if (md_type == 4 && zdf020 == 2) {
+            read_zmb004_2(bits);
+        } else if (md_type == 4 && zdf020 == 3) {
+            read_zmb004_3(bits);
+        } else {
+            if (md_type == 4) {
+                fprintf(stderr, "ZMB004: unsupported tag %d (only tags 2 and 3 implemented)\n", zdf020);
+            }
+            skip_bits(bits, (size_t)std::max(0, n_bits));
+        }
+        size_t used = before - bits.size();
+        if ((int)used != n_bits) {
+            fprintf(stderr, "ZMB012: md_type=%d tag=%d used %zu of %d bits\n",
+                    md_type, zdf020, used, n_bits);
+            if (used < (size_t)n_bits) skip_bits(bits, (size_t)n_bits - used);
+        }
+        zdf020 = fields(bits, 20);
+    }
+}
+
 void MetaSatGroup(std::vector<uint8_t>& bits, metadata_t& md) {
     // Implement the decoding logic for Satellite Group Definition
     auto md_tag = fields(bits, 20); // ZDF020 SSRZ Metadata Tag
@@ -1176,10 +1309,12 @@ void MetaGrid(std::vector<uint8_t>& bits, metadata_t& md) {
                 */
                 for (int j = 0; j < zdf094; ++j) {   // ZDB010 Compressed Chain Block (Table 7.12)
                     int n_pts = fields(bits, 95);    // ZDF095 Npts/chain (+1 offset in fields())
+                    if (j == 0) g_grid_chains[zdf105].clear();
+                    g_grid_chains[zdf105].push_back(n_pts);
                     int p0    = fields(bits, 96);    // ZDF096 bin size for first chain point
                     if (n_pts < 1) break;
-                    int_fast64_t lat_i = ZDB001(bits, p0, true);
-                    int_fast64_t lon_i = ZDB001(bits, p0, true);
+                    int_fast64_t lat_i = ZDB001(bits, p0);
+                    int_fast64_t lon_i = ZDB001(bits, p0);
                     double lat0 = dx0 * (double)lat_i;   // rad
                     double lon0 = dx0 * (double)lon_i;   // rad
                     std::array<double, 2> r1 = {lat0, lon0};
@@ -1479,9 +1614,59 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
                     auto zdf105 = fields(msg_content_bits, 105); // SSRZ Grid ID
                     auto zdf106 = fields(msg_content_bits, 106); // SSRZ Grid IOD
-                    // ZDB006
-                    // dec_msg = TropoGrid(msg_content, metadata);
-                    // corrections.update_grt(dec_msg);
+                    /* ZDB006: one ZDB005 per chain and per troposphere component.
+                       ZDB005 = ZDF315 + ZDB002 (ZDF301, ZDF302, N x ZDB001).
+                       ZDF315 (predictor) is only allowed with ZDF103==1 in the
+                       grid; the GEPOS stream uses ZDF103==0, so only the plain
+                       path occurs. */
+                    if (!g_tropo_meta.valid ||
+                        g_grid_chains.find(zdf105) == g_grid_chains.end()) {
+                        fprintf(stderr, "ZM004: no tropo metadata or chains for grid %d\n", zdf105);
+                    } else {
+                        const std::vector<int>& chain_pts = g_grid_chains[zdf105];
+                        for (size_t ci = 0; ci < g_tropo_meta.comps.size(); ci++) {
+                            int p0 = g_tropo_meta.p0[ci];
+                            double res0 = g_tropo_meta.res[ci];
+                            std::vector<double> vals;
+                            bool ok = true;
+                            for (size_t ch = 0; ch < chain_pts.size() && ok; ch++) {
+                                int np = chain_pts[ch];
+                                int zdf315 = fields(msg_content_bits, 315); // predictor flag
+                                if (zdf315 != 0) {
+                                    fprintf(stderr, "ZM004: ZDF315=1 (predictor) not supported\n");
+                                    ok = false;
+                                    break;
+                                }
+                                int a = fields(msg_content_bits, 301);  // scale factor
+                                int b = fields(msg_content_bits, 302);  // bin size
+                                int p = b + p0;
+                                double dx = res0 * std::pow(2.0, a);
+                                for (int k = 0; k < np; k++) {
+                                    int_fast64_t raw = ZDB001(msg_content_bits, p);
+                                    if (raw == std::numeric_limits<int_fast64_t>::min()) {
+                                        vals.push_back(std::numeric_limits<double>::quiet_NaN());
+                                    } else {
+                                        vals.push_back(dx * (double)raw);
+                                    }
+                                }
+                            }
+                            if (ok) {
+                                double mn = 0, mx = 0, sum = 0;
+                                size_t cnt = 0;
+                                for (double v : vals) {
+                                    if (std::isnan(v)) continue;
+                                    if (cnt == 0) { mn = mx = v; }
+                                    mn = std::min(mn, v);
+                                    mx = std::max(mx, v);
+                                    sum += v;
+                                    cnt++;
+                                }
+                                fprintf(stderr, "ZM004 grid=%d t=%d comp=%c n=%zu min=%.5f max=%.5f mean=%.5f m\n",
+                                        zdf105, zdf050, g_tropo_meta.comps[ci], vals.size(),
+                                        mn, mx, cnt ? sum / cnt : 0.0);
+                            }
+                        }
+                    }
                 } else if ((zdf002 == 4)) { // ZM005 && (metadata.md_gr != nullptr) && haveReceivedLowRateMessage) {
                     // SSRZ Satellite dependent Regional Ionosphere Correction Message (ZM005)
                     zdf050 = fields(msg_content_bits, 50);  // SSRZ 15 minutes time tag
@@ -1554,6 +1739,7 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                 } else if (zdf002 == 11) {
                     // SSRZ Metadata Message (ZM012) **rarely seen**
                     auto zdf005 = fields(msg_content_bits, 5);   // SSRZ Metadata IOD
+                    MetaMsg(msg_content_bits);                   // ZMB012 (ZMB004 decoded)
                     // ZMB012
                     // dec_msg = MetaMsg(msg_content, metadata);
                     // metadata.update_md_gr(dec_msg);
