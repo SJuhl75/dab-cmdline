@@ -1397,6 +1397,29 @@ static void ntrip_server_thread()
                 (void)send(c, f.data(), f.size(), MSG_NOSIGNAL);
             g_clients.push_back(c);
         }
+        else {
+            /* Die SSR-Frames entstehen nur beim Eintreffen eines ZM002-Satzes
+               (rund alle 20-30 s). Clients wie str2str/rtkrcv trennen aber
+               nach wenigen Sekunden ohne Daten. Deshalb die zuletzt erzeugten
+               Frames regelmaessig erneut senden. */
+            static time_t last = 0;
+            time_t now = time(nullptr);
+            if (now - last >= 5 && !g_clients.empty()) {
+                last = now;
+                std::lock_guard<std::mutex> lk(g_cli_mtx);
+                for (auto it = g_clients.begin(); it != g_clients.end(); ) {
+                    bool dead = false;
+                    for (const auto& f : g_recent) {
+                        if (send(*it, f.data(), f.size(), MSG_NOSIGNAL) < 0) {
+                            dead = true;
+                            break;
+                        }
+                    }
+                    if (dead) { close(*it); it = g_clients.erase(it); }
+                    else ++it;
+                }
+            }
+        }
     }
     close(srv);
 }
