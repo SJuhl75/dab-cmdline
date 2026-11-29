@@ -1954,10 +1954,11 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                        (bit 0 = PRN 1), only for the GNSS of the selected group. */
                     g_lr_sv_ids.clear();
                     for (size_t gi = 0; gi < ginfo.count; gi++) {
+                        int gid = ginfo.elements[gi].NavSysId;
                         int max_id = ginfo.elements[gi].maxSatID;
                         for (int k = 0; k < max_id; k++) {
                             int b = fields(msg_content_bits, 17, 1, -1);
-                            if (b) g_lr_sv_ids.push_back(ginfo.elements[gi].NavSysId * 1000 + (k + 1));
+                            if (b) g_lr_sv_ids.push_back(gid * 1000 + (k + 1));
                         }
                     }
                     /* ZDF309: SSRZ BE IOD sequence, one field per transmitted
