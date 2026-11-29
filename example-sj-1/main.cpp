@@ -543,6 +543,9 @@ int	main (int argc, char **argv) {
 	}
 
 	run. store (true);
+	//	NTRIP-Server (Port 5003) sofort oeffnen, damit Clients sich verbinden
+	//	koennen, bevor der erste SSR-Frame erzeugt wurde
+	ssrz_start_ntrip ();
 	//	ssrzr_thread.detach();  // Detach the thread to allow it to run independently
 	std::thread keyboard_listener = std::thread (&listener);
         /* std::cerr << "we try to start program " <<

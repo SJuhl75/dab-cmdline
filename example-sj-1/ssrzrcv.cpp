@@ -1366,6 +1366,15 @@ static void ntrip_start(int port)
     g_srv_thread.detach();
 }
 
+/* NTRIP-Server genau einmal starten; auch von main() aufrufbar, damit Port
+   5003 schon vor dem ersten Frame offen ist (Clients koennen sich verbinden
+   und warten auf Daten). */
+static std::once_flag g_ntrip_once;
+void ssrz_start_ntrip()
+{
+    std::call_once(g_ntrip_once, []() { ntrip_start(5003); });
+}
+
 /* ---------------------------------------------------------------------------
  * RTCM3-Writer (Schritt 3) + SSR-Clock-Encoder (Schritt 4, MT 1058/1064/1241)
  * ------------------------------------------------------------------------- */
@@ -1411,8 +1420,7 @@ static void write_rtcm_frame(const std::vector<uint8_t>& payload, FILE* f)
     all.push_back((uint8_t)(crc >> 8));
     all.push_back((uint8_t)crc);
     std::fwrite(all.data(), 1, all.size(), f);
-    static bool srv_started = false;
-    if (!srv_started) { srv_started = true; ntrip_start(5003); }
+    ssrz_start_ntrip();
     ntrip_broadcast(all.data(), all.size());
 }
 
