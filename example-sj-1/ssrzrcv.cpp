@@ -964,11 +964,14 @@ NavSysInfo_t ZDB017(std::vector<uint8_t>& bits, int parameter1 = -1) {
 
     int zdf014 = fields(bits, 14); // ZDF014 SSRZ Satellite Group Definition Mode
     if (zdf014 == 0) {          // list mode - Groups are defined according to Satellite Group List Bit Mask per GNSS (ZDF015)
-        fprintf(stderr, "DBG: Decoding in LIST mode\n");
-        /* TB UPDATED! for (int i = 0; i < n_systems; ++i) { // NG,GNSS
-            auto zdf015 = fields(bits, 15, zdf013[i]); // ZDF015 SSRZ High Rate Satellite Group List Bit Mask (n0 set by ZDF011 / ZDF012)
-            fprintf(stderr, "DBG: ZDF015[%d]=%d\n", i, zdf015);
-        }*/
+        /* ZDF015: one bit per satellite (maxSatID bits per GNSS). Without this
+           the following metadata blocks would be parsed at the wrong position. */
+        for (size_t i = 0; i < NavSysInfo.size(); i++) {
+            int max_id = std::get<2>(NavSysInfo[i]);
+            for (int k = 0; k < max_id; k++) {
+                (void)fields(bits, -1, 1, -1);              // ZDF015
+            }
+        }
     } else if (zdf014 == 6) {   // 6: GNSS mode - set all satellites from the lowest to the maximum satellite number indicated by ZDF013
         //fprintf(stderr, "DBG: Decoding in GNSS mode\n");
         for (int i = 0; i < n_systems; ++i) {
