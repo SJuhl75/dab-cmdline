@@ -7,6 +7,7 @@
  */
 #include <iostream>
 #include <vector>
+#include <cstring>    // std::memcpy (float32 decoding)
 #include <mutex>
 #include <iomanip>  // Für std::hex und std::setw
 #include <fstream>  // For std::ofstream
@@ -1095,19 +1096,67 @@ static void read_zdb018(std::vector<uint8_t>& bits)
     fields(bits, 54);                          // offset of SSR update interval [s]
 }
 
-/* ZDB060 SSRZ Model Parameters Block (Table 15.1):
-   ZDF110 (uint8), ZDF111 (uint8), ZDF112 (uint8), ZDF114 (int32) x n_int,
-   ZDF113 (uint8), ZDF115 (float32) x n_flt. The parameter values themselves
-   are not needed to locate the following fields. */
-static void read_zdb060(std::vector<uint8_t>& bits)
+/* Python helper compute_order_list(): number of combined order m+l blocks. */
+static int compute_order_list(int n_coeff)
 {
+    int nmax = (int)std::lround(n_coeff / 2.0);
+    int kk = 0, cnt = 0;
+    for (int mm = 0; mm < nmax; mm++) {
+        kk += 1;
+        if (kk + nmax <= n_coeff) {
+            for (int ll = 0; ll < nmax; ll++) { kk += 1; cnt++; }
+        }
+    }
+    return cnt;
+}
+
+static int32_t read_s32(std::vector<uint8_t>& bits)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 32; i++) v = (v << 1) | (uint32_t)fields(bits, -1, 1, -1);
+    return (int32_t)v;
+}
+
+static float read_f32(std::vector<uint8_t>& bits)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 32; i++) v = (v << 1) | (uint32_t)fields(bits, -1, 1, -1);
+    float f = 0.0f;
+    std::memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
+struct zdb060_t {
+    int n_int = 0;
+    int32_t int0 = 0;
+    int n_flt = 0;
+    float flt0 = 0.0f;
+};
+
+/* ZDB060 SSRZ Model Parameters Block (Table 15.1) with decoded values
+   (ZDF114 int32, ZDF115 float32). */
+static zdb060_t read_zdb060(std::vector<uint8_t>& bits)
+{
+    zdb060_t r;
     fields(bits, 110);                         // model ID
     fields(bits, 111);                         // model version
-    int n_int = fields(bits, 112);             // number of integer parameters
-    skip_bits(bits, 32u * (size_t)std::max(0, n_int));
-    int n_flt = fields(bits, 113);             // number of float parameters
-    skip_bits(bits, 32u * (size_t)std::max(0, n_flt));
+    r.n_int = fields(bits, 112);               // number of integer parameters
+    for (int i = 0; i < r.n_int; i++) {
+        int32_t v = read_s32(bits);            // ZDF114
+        if (i == 0) r.int0 = v;
+    }
+    r.n_flt = fields(bits, 113);               // number of float parameters
+    for (int i = 0; i < r.n_flt; i++) {
+        float v = read_f32(bits);              // ZDF115
+        if (i == 0) r.flt0 = v;
+    }
+    return r;
 }
+
+/* forward declaration: defined below, used by read_zmb002() */
+static void read_zdb023(std::vector<uint8_t>& bits, int nb_model,
+                        std::vector<std::vector<int>>& orders,
+                        std::vector<int>& bins);
 
 /* Shared tail of ZMB004-2/-3: ZDF107 mask followed by ZDF076/ZDF043 per
    transmitted component (dry=bit0, wet=bit1, total=bit2). */
@@ -1284,6 +1333,11 @@ struct lr_meta_t {
     sig_mask_t pb_sig;                          // phase bias signals
     int  pb_cr = 0, pb_bl = 0, pb_ofl = 0;      // ZDF071/072/073
     int  iono_flag = 0;                         // ZDF134
+    int  iono_rsi = 0;                          // ZDB060 int_mp[0] (N coefficients)
+    double iono_hgt = 0.0;                      // ZDB060 flt_mp[0] (layer height km)
+    int  iono_nb_model = 0;                     // compute_order_list(rsi)
+    std::vector<std::vector<int>> iono_orders;  // ZDB024 order bit masks
+    std::vector<int> iono_bins;                 // ZDB024 p0
     std::vector<int> iod_len;                   // ZDB030 / ZDF199 (per GNSS 0..6)
 };
 static lr_meta_t g_lr_meta;
@@ -1391,9 +1445,15 @@ static void read_zmb002(std::vector<uint8_t>& bits, int tag)
     g_lr_meta.pb_ofl = fields(bits, 73);                      // ZDF073
     g_lr_meta.iono_flag = fields(bits, 134);                  // ZDF134
     if (g_lr_meta.iono_flag == 1) {
-        read_zdb060(bits);                                    // ZDB060
+        zdb060_t m = read_zdb060(bits);                       // ZDB060
+        g_lr_meta.iono_rsi = m.int0;
+        g_lr_meta.iono_hgt = (double)m.flt0;
+        g_lr_meta.iono_nb_model = compute_order_list(m.int0);
         fields(bits, 74);                                     // ZDF074
-        /* ZDB023 would follow; not used by the GEPOS stream. */
+        read_zdb023(bits, std::max(1, g_lr_meta.iono_nb_model),
+                    g_lr_meta.iono_orders, g_lr_meta.iono_bins);
+        fprintf(stderr, "  ZMB002 iono: rsi=%d hgt=%.1f km orders=%zu\n",
+                g_lr_meta.iono_rsi, g_lr_meta.iono_hgt, g_lr_meta.iono_orders.size());
     }
     g_lr_meta.valid = true;
     fprintf(stderr, "ZMB002 tag=%d n_g=%d clk=%d c0=%d orb_p=%d n_orb=%zu vel=%d cb=%d pb(%d,%d,%d) iono=%d\n",
@@ -1402,6 +1462,23 @@ static void read_zmb002(std::vector<uint8_t>& bits, int tag)
             g_lr_meta.orb_p, g_lr_meta.rb_orb.size(), g_lr_meta.n_vel,
             g_lr_meta.n_rb_cb, g_lr_meta.pb_cr, g_lr_meta.pb_bl,
             g_lr_meta.pb_ofl, g_lr_meta.iono_flag);
+}
+
+/* ZDB023 SSRZ Compressed Coefficient Data Block Definition (Table 7.21):
+   ZDF042 + ZDB024 (order bit mask over nb_model bits + ZDF043 p0) per block. */
+static void read_zdb023(std::vector<uint8_t>& bits, int nb_model,
+                        std::vector<std::vector<int>>& orders,
+                        std::vector<int>& bins)
+{
+    int n_rb = fields(bits, 42);                          // ZDF042
+    for (int i = 0; i < n_rb; i++) {
+        std::vector<int> mask;
+        for (int b = 0; b < nb_model; b++) {
+            mask.push_back(fields(bits, -1, 1, -1));      // ZDF116
+        }
+        orders.push_back(mask);
+        bins.push_back(fields(bits, 43));                 // ZDF043
+    }
 }
 
 /* ZMB004-2 SSRZ Gridded Troposphere Correction Metadata (Table 9.13) */
@@ -2123,8 +2200,37 @@ uint32_t calc_crc_msg(const std::vector<uint8_t>& data) { // Compute CRC-24Q
                                 }
                             }
                         }
-                        fprintf(stderr, "ZM002 clock=%ld orbit=%ld cb=%ld pb=%ld nan=%ld rem=%zu\n",
-                                n_c, n_o, n_cb, n_pb, n_nan, msg_content_bits.size());
+                        /* ZDB008: satellite-dependent global ionosphere
+                           coefficients. n_coeff per rice block from the
+                           ZDB024 order masks, limited by n_coeff_max (rsi). */
+                        long n_gsi = 0;
+                        if (g_lr_meta.iono_flag == 1 && !g_lr_meta.iono_orders.empty()) {
+                            int n_coeff_max = g_lr_meta.iono_rsi;
+                            int n_coeff_tot = 0;
+                            for (size_t ri = 0; ri < g_lr_meta.iono_orders.size(); ri++) {
+                                int p0 = (ri < g_lr_meta.iono_bins.size()) ? g_lr_meta.iono_bins[ri] : 0;
+                                int n_coeff = 0;
+                                for (size_t lm = 0; lm < g_lr_meta.iono_orders[ri].size(); lm++) {
+                                    if (g_lr_meta.iono_orders[ri][lm] != 1) continue;
+                                    int add = (int)lm + 1;
+                                    if ((int)lm + 1 + n_coeff_tot > n_coeff_max)
+                                        add = n_coeff_max - n_coeff_tot;
+                                    n_coeff += add;
+                                }
+                                n_coeff_tot += n_coeff;
+                                long n_para = (long)n_coeff * (long)g_lr_sv_ids.size();
+                                if (n_para <= 0) continue;
+                                int a = fields(msg_content_bits, 301);
+                                int b = fields(msg_content_bits, 302);
+                                int p = b + p0;
+                                for (long k = 0; k < n_para; k++) {
+                                    ZDB001(msg_content_bits, p);
+                                }
+                                n_gsi += n_para;
+                            }
+                        }
+                        fprintf(stderr, "ZM002 clock=%ld orbit=%ld vel=%ld cb=%ld pb=%ld gsi=%ld nan=%ld rem=%zu\n",
+                                n_c, n_o, n_v, n_cb, n_pb, n_gsi, n_nan, msg_content_bits.size());
                     }
 
                     // dec_msg = CorrLr(msg_content, metadata);
