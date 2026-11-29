@@ -1311,6 +1311,7 @@ static rice_block_def_t read_zdb021(std::vector<uint8_t>& bits, int n_par)
 static int g_ntrip_port = 5003;
 static int g_gps_tow = -1;      // ZM009 ZDF052 (GPS-Sekunden der Woche)
 static std::vector<int> g_clients;
+static std::vector<std::vector<uint8_t>> g_recent;   /* letzte Frames fuer neue Clients */
 static std::mutex g_cli_mtx;
 static std::atomic<bool> g_srv_stop{false};
 static std::thread g_srv_thread;
@@ -1340,6 +1341,8 @@ static void ntrip_server_thread()
             const char* ok = "ICY 200 OK\r\nServer: ssrz2rtcm\r\n\r\n";
             (void)send(c, ok, strlen(ok), MSG_NOSIGNAL);
             std::lock_guard<std::mutex> lk(g_cli_mtx);
+            for (const auto& f : g_recent)
+                (void)send(c, f.data(), f.size(), MSG_NOSIGNAL);
             g_clients.push_back(c);
         }
     }
@@ -1349,6 +1352,10 @@ static void ntrip_server_thread()
 static void ntrip_broadcast(const uint8_t* buf, size_t len)
 {
     std::lock_guard<std::mutex> lk(g_cli_mtx);
+    /* letzte Frames merken: neue Clients bekommen sie sofort, statt bis zum
+       naechsten ZM002-Satz (bis zu 15 min) zu warten */
+    g_recent.emplace_back(buf, buf + len);
+    if (g_recent.size() > 16) g_recent.erase(g_recent.begin());
     for (auto it = g_clients.begin(); it != g_clients.end(); ) {
         ssize_t r = send(*it, buf, len, MSG_NOSIGNAL);
         if (r < 0) {
